@@ -1,0 +1,19 @@
+post_install() {
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload
+        systemctl enable --now elgato4k-capture.service
+    else
+        systemctl enable elgato4k-capture.service
+    fi
+}
+
+pre_remove() {
+    # An existing administrator-installed service belongs to the old installer.
+    if [ ! -e /etc/systemd/system/elgato4k-capture.service ]; then
+        if [ -d /run/systemd/system ]; then
+            systemctl disable --now elgato4k-capture.service
+        else
+            systemctl disable elgato4k-capture.service
+        fi
+    fi
+}

@@ -1085,6 +1085,9 @@ pub fn run_capture(opts: &CaptureOptions) -> Result<(), Box<dyn std::error::Erro
     let mut last_report = Instant::now();
     let mut last_frames = 0u64;
     let mut last_bytes = 0u64;
+    let mut progress_frames = 0;
+    let mut last_progress = Instant::now();
+    let mut stalled = false;
 
     loop {
         if platform::stop_requested()
@@ -1120,6 +1123,7 @@ pub fn run_capture(opts: &CaptureOptions) -> Result<(), Box<dyn std::error::Erro
             last_report = Instant::now();
             last_frames = 0;
             last_bytes = 0;
+            last_progress = Instant::now();
             pool = AsyncTransferPool::new(
                 &stream_handle.handle,
                 info.bulk_endpoint,
@@ -1131,6 +1135,15 @@ pub fn run_capture(opts: &CaptureOptions) -> Result<(), Box<dyn std::error::Erro
         }
 
         let _ = usb_ctx.handle_events(Some(Duration::from_millis(50)));
+
+        let emitted = emitted_shared.load(Ordering::Relaxed);
+        if emitted != progress_frames {
+            progress_frames = emitted;
+            last_progress = Instant::now();
+        } else if last_progress.elapsed() >= Duration::from_secs(8) {
+            stalled = true;
+            break;
+        }
 
         let report_dt = last_report.elapsed().as_secs_f64();
         if report_dt >= 1.0 {
@@ -1184,6 +1197,9 @@ pub fn run_capture(opts: &CaptureOptions) -> Result<(), Box<dyn std::error::Erro
 
     if let Some(err) = stats.error {
         return Err(err.into());
+    }
+    if stalled {
+        return Err("No complete video frames for 8 seconds".into());
     }
     Ok(())
 }

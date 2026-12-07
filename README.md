@@ -4,7 +4,12 @@
 
 OpenCapture is an independent project based on [elgato4k-linux](https://github.com/13bm/elgato4k-linux). The goal is a desktop app for previewing and recording HDMI sources and configuring the capture card from one window.
 
-The current build provides a Rust capture engine, hardware controls for the Elgato 4K X and 4K S, and an OBS bridge for the 4K X. The desktop app is planned. The existing binary is still called `elgato4k-linux`, and the commands below use that name.
+The current build provides a Rust capture engine, hardware controls for the Elgato 4K X and 4K S, and an OBS bridge for the 4K X. The desktop prototype includes a GTK preview, capture diagnostics, and local MKV recording. The existing CLI is still called `elgato4k-linux`, and the maintenance commands below use that name.
+
+The [Arch/CachyOS package recipe](packaging/arch/PKGBUILD) adds OpenCapture to
+the application menu and enables the bridge at boot. It requires the headers
+that match the running kernel so DKMS can build the loopback module. The package
+recipe is for development while the graphical installation flow is being tested.
 
 ## Desktop roadmap
 

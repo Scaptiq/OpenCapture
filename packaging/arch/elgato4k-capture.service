@@ -1,0 +1,12 @@
+[Unit]
+Description=OpenCapture 4K X capture bridge
+After=systemd-modules-load.service systemd-udevd.service
+
+[Service]
+ExecStartPre=/usr/bin/modprobe v4l2loopback
+ExecStart=/usr/bin/elgato4k-linux --daemon
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

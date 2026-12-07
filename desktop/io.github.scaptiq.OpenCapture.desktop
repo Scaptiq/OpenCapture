@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=OpenCapture
+Comment=Preview and record HDMI capture
+Exec=opencapture
+Icon=camera-video
+Terminal=false
+Categories=AudioVideo;Video;Recorder;
+StartupNotify=true
