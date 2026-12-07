@@ -8,10 +8,26 @@ The current build provides a Rust capture engine, hardware controls for the Elga
 
 ## Desktop roadmap
 
+The 4K X bridge is a system service. Once installed, it starts at boot before
+desktop login and retries when the card reconnects. OBS can use the bridge
+without launching OpenCapture. Closing the desktop app must leave the bridge
+and any active OBS capture running.
+
 1. **Preview.** Detect the 4K X, show the negotiated USB speed and available modes, and display live video with an audio meter. Show received frame rate separately from the selected mode.
 2. **Record.** Add one-click local recording with audio, a destination picker, and visible capture and encoder drop counts. Start with SDR and validate sustained 1080p60 and 4K60 on native Linux.
 3. **Configure.** Bring the existing card controls into a device panel. Keep settings that interrupt capture, such as a USB mode change, behind a clear confirmation.
 4. **Expand.** Verify high frame rate and HDR modes independently, then add hardware encoding and packaging for more Linux distributions.
+
+The bridge service owns the physical video stream. The desktop app will read
+the same loopback video as OBS and use the card's audio input. Launching the app,
+opening its preview, or starting its recording must preserve the active bridge
+mode. A device change that requires restarting capture must be explicit.
+
+Before releasing the desktop app, verify that OBS receives live frames after a
+reboot without ever opening the app, that opening and closing the app during an
+OBS recording does not interrupt video, and that the bridge resumes delivering
+frames after a USB reconnect. Check whether OBS automatically reopens the source
+after a reconnect separately.
 
 > ⚠️ **Disclaimer**: This is an unofficial, community-developed tool. It is not affiliated with, endorsed by, or supported by Elgato/Corsair.
 
