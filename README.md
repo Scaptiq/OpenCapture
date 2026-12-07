@@ -13,6 +13,13 @@ desktop login and retries when the card reconnects. OBS can use the bridge
 without launching OpenCapture. Closing the desktop app must leave the bridge
 and any active OBS capture running.
 
+The supported desktop workflow must work without a terminal. The Linux package
+installs the bridge and its dependencies. The app shows whether the bridge is
+ready, waiting for the card, or needs attention. Users can inspect diagnostics,
+change supported settings, and recover from common errors in the app. When a
+system change requires administrator access, use the desktop authentication
+prompt. Keep ordinary preview and recording unprivileged.
+
 1. **Preview.** Detect the 4K X, show the negotiated USB speed and available modes, and display live video with an audio meter. Show received frame rate separately from the selected mode.
 2. **Record.** Add one-click local recording with audio, a destination picker, and visible capture and encoder drop counts. Start with SDR and validate sustained 1080p60 and 4K60 on native Linux.
 3. **Configure.** Bring the existing card controls into a device panel. Keep settings that interrupt capture, such as a USB mode change, behind a clear confirmation.
