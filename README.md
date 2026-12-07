@@ -1,8 +1,17 @@
-# elgato4k-linux
+# OpenCapture
 
-**Unofficial Linux control utility for Elgato 4K capture cards**
+**Open-source HDMI capture for Linux**
 
-A command-line tool to control Elgato 4K X and 4K S capture cards on Linux. Supports HDR tone mapping, HDMI color range adjustment, EDID source selection, custom EDID configuration, USB speed switching, audio input selection, and video scaler control.
+OpenCapture is an independent project based on [elgato4k-linux](https://github.com/13bm/elgato4k-linux). The goal is a desktop app for previewing and recording HDMI sources and configuring the capture card from one window.
+
+The current build provides a Rust capture engine, hardware controls for the Elgato 4K X and 4K S, and an OBS bridge for the 4K X. The desktop app is planned. The existing binary is still called `elgato4k-linux`, and the commands below use that name.
+
+## Desktop roadmap
+
+1. **Preview.** Detect the 4K X, show the negotiated USB speed and available modes, and display live video with an audio meter. Show received frame rate separately from the selected mode.
+2. **Record.** Add one-click local recording with audio, a destination picker, and visible capture and encoder drop counts. Start with SDR and validate sustained 1080p60 and 4K60 on native Linux.
+3. **Configure.** Bring the existing card controls into a device panel. Keep settings that interrupt capture, such as a USB mode change, behind a clear confirmation.
+4. **Expand.** Verify high frame rate and HDR modes independently, then add hardware encoding and packaging for more Linux distributions.
 
 > ⚠️ **Disclaimer**: This is an unofficial, community-developed tool. It is not affiliated with, endorsed by, or supported by Elgato/Corsair.
 
@@ -55,11 +64,7 @@ sudo pacman -S libusb
 ### Build from source
 
 ```bash
-# Clone the repository
-git clone https://github.com/13bm/elgato4k-linux.git
-cd elgato4k-linux
-
-# Build release binary
+# Build the release binary from your OpenCapture checkout
 cargo build --release
 
 # Install system-wide and enable automatic plug-and-play capture bridge (4K X)
@@ -340,14 +345,14 @@ The tool briefly detaches the kernel driver to send commands, which may cause a 
 Contributions welcome! Areas for improvement:
 - Custom EDID file upload support
 - Support for other USB Elgato devices
-- GUI wrapper
+- Desktop preview and recording
 - Additional feature reverse engineering
 
-Since I gave away my 4K S, testing and feature adding will be limited. If you have a 4K S and can test, please open an issue with your results!
+Hardware reports for the 4K S are welcome. Include the kernel version, negotiated USB speed, capture mode, and observed result.
 
 ## License
 
-This project is licensed under the [GNU General Public License v3.0](LICENSE).
+This project remains licensed under the [GNU General Public License v3.0 or later](LICENSE).
 
 ## Disclaimer
 
