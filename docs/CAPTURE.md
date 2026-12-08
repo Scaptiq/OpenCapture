@@ -154,7 +154,9 @@ reboot, the packaged system service was active at the login screen and both
 virtual video devices existed. In the USB-disabled test VM, OBS and
 OpenCapture displayed separate synthetic feeds concurrently, and closing
 OpenCapture left the OBS feed moving. A synthetic recording decoded as H.264
-video and Opus audio. The live-hardware checks below remain open.
+video and Opus audio. With no card attached, the device-settings helper
+returned an error and brought the bridge back up. The live-hardware checks
+below remain open.
 
 ### Native Linux acceptance test
 
