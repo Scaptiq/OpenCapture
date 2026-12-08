@@ -1,13 +1,13 @@
 # Build from a full OpenCapture checkout.
 pkgname=opencapture
 pkgver=0.1.0
-pkgrel=9
+pkgrel=10
 pkgdesc='Desktop HDMI capture and independent OBS bridge for the Elgato 4K X'
 arch=('x86_64')
 url='https://github.com/Scaptiq/elgato4k-linux'
 license=('GPL-3.0-or-later')
-depends=('gtk4' 'python-gobject' 'libusb' 'gst-plugin-gtk4' 'gst-plugins-good'
-         'gst-plugins-bad' 'gst-plugins-ugly' 'v4l2loopback-dkms' 'polkit')
+depends=('gtk4' 'python' 'python-gobject' 'libusb' 'gst-plugin-gtk4' 'gst-plugins-base'
+         'gst-plugins-good' 'gst-plugins-bad' 'gst-plugins-ugly' 'gst-libav' 'v4l2loopback-dkms' 'polkit')
 makedepends=('cargo')
 optdepends=('linux-cachyos-headers: DKMS headers for the standard CachyOS kernel'
             'linux-headers: DKMS headers for the standard Arch Linux kernel')
@@ -21,7 +21,11 @@ build() {
 package() {
     local project="$startdir/../.."
     install -Dm755 "$srcdir/target/release/elgato4k-linux" "$pkgdir/usr/bin/elgato4k-linux"
-    install -Dm755 "$project/desktop/opencapture.py" "$pkgdir/usr/bin/opencapture"
+    install -Dm755 "$project/desktop/opencapture" "$pkgdir/usr/bin/opencapture"
+    local module
+    for module in opencapture.py workspace.py recordings.py snapshot.py; do
+        install -Dm644 "$project/desktop/$module" "$pkgdir/usr/lib/opencapture/$module"
+    done
     install -Dm755 "$project/desktop/opencapture-control" "$pkgdir/usr/lib/opencapture/opencapture-control"
     install -Dm644 "$project/desktop/io.github.scaptiq.OpenCapture.policy" \
         "$pkgdir/usr/share/polkit-1/actions/io.github.scaptiq.OpenCapture.policy"

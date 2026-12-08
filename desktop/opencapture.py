@@ -2,6 +2,8 @@
 """OpenCapture desktop client for the independent 4K X bridge."""
 
 from pathlib import Path
+import json
+from threading import Lock, Thread
 import time
 import uuid
 
@@ -9,11 +11,17 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gst", "1.0")
-from gi.repository import Gio, GLib, Gst, Gtk
+from gi.repository import Gio, GLib, Gst, Gtk, Pango
+
+from recordings import show_recordings
+from snapshot import save_snapshot
+from workspace import CSS, build_workspace
 
 Gst.init(None)
 
 BRIDGE_LABEL = "OpenCapture Preview"
+QUALITY = {"compact": ("Compact", 28), "balanced": ("Balanced", 23), "high": ("High quality", 18)}
+FORMATS = {"mkv": "MKV · H.264 / Opus", "mp4": "MP4 · H.264 / AAC"}
 DEVICE_ACTIONS = (
     ("Restart capture bridge", ("restart",)),
     ("Capture preset · Automatic", ("capture-mode", "auto")),
@@ -106,73 +114,131 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.bridge_state = {}
         self.bridge_check_after = 0.0
         self.bridge_check_pending = False
+        self.record_started = None
+        self.record_partial = None
+        self.snapshot_lock = Lock()
+        self.snapshot_target = None
+        self.snapshot_busy = False
+        self.monitor_pipeline = None
+        self.monitor_input = None
+        self.closed = False
         videos = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_VIDEOS)
         self.folder = Path(videos) if videos and Path(videos).is_dir() else Path.home()
-
-        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
-        for side in ("top", "bottom", "start", "end"):
-            getattr(root, f"set_margin_{side}")(22)
-        self.set_child(root)
-
-        toolbar = Gtk.Box(spacing=12)
-        title = Gtk.Label(label="OpenCapture", xalign=0, hexpand=True)
-        title.add_css_class("title")
-        toolbar.append(title)
-        for label, callback in (
-            ("Diagnostics", self.show_diagnostics),
-            ("Device settings", self.show_device_settings),
-            ("Recording folder", self.choose_folder),
-        ):
-            button = Gtk.Button(label=label)
-            button.connect("clicked", callback)
-            toolbar.append(button)
-        root.append(toolbar)
-
-        self.picture = Gtk.Picture(hexpand=True, vexpand=True, can_shrink=True)
-        self.picture.set_content_fit(Gtk.ContentFit.CONTAIN)
-        self.hint = Gtk.Label(label="Checking the capture bridge…", wrap=True, justify=Gtk.Justification.CENTER)
-        self.hint.set_max_width_chars(46)
-        preview = Gtk.Overlay(child=self.picture)
-        preview.add_css_class("preview")
-        preview.add_overlay(self.hint)
-        root.append(preview)
-
-        controls = Gtk.Box(spacing=16)
-        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, hexpand=True)
-        self.status = Gtk.Label(label="Looking for the bridge", xalign=0, wrap=True)
-        self.note = Gtk.Label(label=str(self.folder), xalign=0, wrap=True)
-        self.note.add_css_class("secondary")
-        text.append(self.status)
-        text.append(self.note)
-        controls.append(text)
-        self.meter = Gtk.LevelBar(min_value=0, max_value=1, valign=Gtk.Align.CENTER)
-        self.meter.set_size_request(112, -1)
-        self.meter.set_tooltip_text("HDMI audio level")
-        controls.append(self.meter)
-        self.record = Gtk.Button(label="Record", sensitive=False)
-        self.record.add_css_class("record")
-        self.record.connect("clicked", self.toggle_record)
-        controls.append(self.record)
-        root.append(controls)
+        self.settings_path = Path(GLib.get_user_config_dir()) / "opencapture" / "settings.json"
+        self.container, self.quality, self.listen_level = "mkv", "balanced", 70
+        self.load_preferences()
 
         css = Gtk.CssProvider()
-        css.load_from_string("""
-            window { background: #17191c; color: #edefef; }
-            .preview { background: #0c0e10; color: #b7c1c4; border: 1px solid #30383c;
-                       min-height: 260px; border-radius: 8px; }
-            .title { font-weight: 750; font-size: 24px; }
-            .secondary { color: #b7c1c4; }
-            .record { background: #f78375; color: #221412; font-weight: 750;
-                      padding: 8px 26px; }
-            .record:disabled { background: #41474c; color: #e4e6e7; }
-        """)
+        css.load_from_string(CSS)
         Gtk.StyleContext.add_provider_for_display(
             self.get_display(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
         )
+        build_workspace(self)
+        self.sync_preferences()
+        self.connect("notify::fullscreened", self.sync_panel)
+        for action_name, shortcut, callback in (
+            ("record", "<Control><Shift>r", self.toggle_record),
+            ("snapshot", "<Control><Shift>s", self.take_snapshot),
+            ("library", "<Control>l", self.show_library),
+            ("fullscreen", "F11", self.toggle_fullscreen),
+            ("exit-fullscreen", "Escape", self.exit_fullscreen),
+        ):
+            action = Gio.SimpleAction.new(action_name, None)
+            action.connect("activate", lambda action, _parameter, handler=callback: handler(action))
+            self.add_action(action)
+            app.set_accels_for_action(f"win.{action_name}", [shortcut])
         self.connect("close-request", self.close_request)
-        GLib.timeout_add_seconds(1, self.tick)
+        self.tick_source = GLib.timeout_add_seconds(1, self.tick)
 
-    def choose_folder(self, _button):
+    def sync_panel(self, *_args):
+        self.controls_panel.set_reveal_child(self.panel_toggle.get_active() and not self.is_fullscreen())
+
+    def toggle_fullscreen(self, _button):
+        self.unfullscreen() if self.is_fullscreen() else self.fullscreen()
+
+    def exit_fullscreen(self, _action):
+        if self.is_fullscreen():
+            self.unfullscreen()
+
+    def show_library(self, _button):
+        show_recordings(self, self.folder)
+
+    def load_preferences(self):
+        try:
+            data = json.loads(self.settings_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return
+            folder = data.get("folder")
+            if isinstance(folder, str) and Path(folder).is_absolute() and Path(folder).is_dir():
+                self.folder = Path(folder)
+            container, quality = data.get("container"), data.get("quality")
+            if isinstance(container, str) and container in FORMATS:
+                self.container = container
+            if isinstance(quality, str) and quality in QUALITY:
+                self.quality = quality
+        except (OSError, ValueError):
+            pass
+
+    def save_preferences(self):
+        path = self.settings_path
+        temporary = path.with_name(f".settings-{uuid.uuid4().hex}")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temporary.write_text(json.dumps({
+                "folder": str(self.folder), "container": self.container, "quality": self.quality,
+            }), encoding="utf-8")
+            temporary.replace(path)
+        except OSError as err:
+            self.note.set_label(f"Settings could not be saved. {err}")
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def sync_preferences(self):
+        self.record_profile.set_label(f"{FORMATS[self.container]}\n{QUALITY[self.quality][0]}")
+        self.destination_label.set_label(str(self.folder))
+
+    def show_recording_settings(self, _button):
+        dialog = Gtk.Window(title="Recording settings", modal=True, transient_for=self,
+                            destroy_with_parent=True)
+        dialog.set_default_size(420, -1)
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        for side in ("top", "bottom", "start", "end"):
+            getattr(content, f"set_margin_{side}")(18)
+        dialog.set_child(content)
+        for label, choices, current, on_change in (
+            ("File format", FORMATS, self.container, lambda key: setattr(self, "container", key)),
+            ("Video quality", {k: QUALITY[k][0] for k in QUALITY}, self.quality,
+             lambda key: setattr(self, "quality", key)),
+        ):
+            content.append(Gtk.Label(label=label, xalign=0))
+            select = Gtk.DropDown.new_from_strings(list(choices.values()))
+            select.update_property([Gtk.AccessibleProperty.LABEL], [label])
+            keys = list(choices)
+            select.set_selected(keys.index(current))
+
+            def changed(widget, _property, keys=keys, on_change=on_change):
+                index = widget.get_selected()
+                if index < len(keys):
+                    on_change(keys[index])
+                    self.sync_preferences()
+                    self.save_preferences()
+
+            select.connect("notify::selected", changed)
+            content.append(select)
+        details = Gtk.Label(label="Applies to the next recording. The OBS bridge keeps its current mode.",
+                            wrap=True, xalign=0)
+        content.append(details)
+        folder = Gtk.Label(label=str(self.folder), wrap=True, selectable=True, xalign=0)
+        folder.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        content.append(folder)
+        choose = Gtk.Button(label="Choose output folder…", halign=Gtk.Align.START)
+        choose.connect("clicked", lambda _button: self.choose_folder(dialog, folder))
+        content.append(choose)
+        dialog.present()
+
+    def choose_folder(self, parent, folder_label):
         dialog = Gtk.FileDialog(title="Choose recording folder")
         dialog.set_initial_folder(Gio.File.new_for_path(str(self.folder)))
 
@@ -183,9 +249,11 @@ class CaptureWindow(Gtk.ApplicationWindow):
                 return
             if path:
                 self.folder = Path(path)
-                self.note.set_label(str(self.folder))
+                folder_label.set_label(path)
+                self.sync_preferences()
+                self.save_preferences()
 
-        dialog.select_folder(self, None, selected)
+        dialog.select_folder(parent, None, selected)
 
     def show_diagnostics(self, _button):
         dialog = Gtk.Window(title="Capture diagnostics", modal=True, transient_for=self)
@@ -212,6 +280,80 @@ class CaptureWindow(Gtk.ApplicationWindow):
             info.append("USB card: Not detected")
         area.set_text("\n".join(info))
         dialog.present()
+
+    def new_capture_path(self, prefix, extension):
+        return self.folder / f"{prefix}-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}.{extension}"
+
+    def take_snapshot(self, _button):
+        if not self.preview or not self.snapshot.get_sensitive() or self.snapshot_busy:
+            return
+        target = self.new_capture_path("Snapshot", "png")
+        self.snapshot_busy = True
+        with self.snapshot_lock:
+            self.snapshot_target = target
+        self.snapshot.set_sensitive(False)
+        self.note.set_label("Taking a snapshot…")
+        GLib.timeout_add_seconds(4, self.snapshot_timeout, target)
+
+    def snapshot_timeout(self, target):
+        with self.snapshot_lock:
+            if self.snapshot_target != target:
+                return GLib.SOURCE_REMOVE
+            self.snapshot_target = None
+        self.snapshot_finished(target, "No video frame arrived.")
+        return GLib.SOURCE_REMOVE
+
+    def encode_snapshot(self, sample, target):
+        error = None
+        try:
+            save_snapshot(sample, target)
+        except (RuntimeError, ValueError, OSError) as err:
+            error = str(err)
+        GLib.idle_add(self.snapshot_finished, target, error)
+
+    def snapshot_finished(self, target, error):
+        self.snapshot_busy = False
+        if not self.closed:
+            self.note.set_label(f"Snapshot failed. {error}" if error else f"Snapshot saved: {target.name}")
+        return GLib.SOURCE_REMOVE
+
+    def toggle_monitor(self, toggle):
+        if not toggle.get_active():
+            self.stop_monitor()
+            return
+        try:
+            frames = self.preview.get_by_name("audio_frames") if self.preview else None
+            caps = frames.get_static_pad("sink").get_current_caps() if frames else None
+            if not caps:
+                raise RuntimeError("Wait until HDMI audio is available.")
+            pipeline = Gst.parse_launch(
+                "appsrc name=monitor_input is-live=true format=time do-timestamp=true"
+                " max-buffers=8 max-bytes=0 leaky-type=downstream"
+                " ! audioconvert ! audioresample ! volume name=monitor_gain"
+                " ! pulsesink sync=false async=false"
+            )
+            source = pipeline.get_by_name("monitor_input")
+            source.set_property("caps", caps)
+            pipeline.get_by_name("monitor_gain").set_property("volume", self.listen_level / 100)
+            self.watch(pipeline)
+            self.monitor_pipeline = pipeline
+            self.monitor_input = source
+        except (GLib.Error, RuntimeError) as err:
+            toggle.set_active(False)
+            self.note.set_label(f"Audio monitor unavailable. {err}")
+
+    def adjust_monitor(self, slider):
+        self.listen_level = slider.get_value()
+        if self.monitor_pipeline:
+            self.monitor_pipeline.get_by_name("monitor_gain").set_property("volume", self.listen_level / 100)
+
+    def stop_monitor(self):
+        self.monitor_input = None
+        if self.monitor_pipeline:
+            self.dispose_pipeline(self.monitor_pipeline)
+            self.monitor_pipeline = None
+        if self.listen.get_active():
+            self.listen.set_active(False)
 
     def refresh_bridge_state(self, now):
         if self.bridge_check_pending or now < self.bridge_check_after:
@@ -328,10 +470,23 @@ class CaptureWindow(Gtk.ApplicationWindow):
 
     def forward_frame(self, sink, target):
         sample = sink.emit("pull-sample")
-        if sample and target == "record_audio":
+        if not sample:
+            return Gst.FlowReturn.OK
+        if target == "record_audio":
             self.last_audio = time.monotonic()
+            output = self.monitor_input
+            if output:
+                buffer = sample.get_buffer().copy()
+                buffer.pts = buffer.dts = Gst.CLOCK_TIME_NONE
+                output.emit("push-buffer", buffer)
+        else:
+            with self.snapshot_lock:
+                destination = self.snapshot_target
+                self.snapshot_target = None
+            if destination:
+                Thread(target=self.encode_snapshot, args=(sample, destination)).start()
         source = getattr(self, target)
-        if sample and source:
+        if source:
             incoming = sample.get_buffer()
             segment = sample.get_segment()
             pts = Gst.CLOCK_TIME_NONE
@@ -352,7 +507,9 @@ class CaptureWindow(Gtk.ApplicationWindow):
         description = (
             VIDEO_PIPELINE + " ! video/x-raw ! tee name=video"
             " video. ! queue leaky=downstream max-size-buffers=2 ! videorate drop-only=true max-rate=30"
-            " ! videoscale ! video/x-raw,width=960,height=540,pixel-aspect-ratio=1/1"
+            " ! videoconvertscale ! video/x-raw,format=BGRA,width=960,height=540,pixel-aspect-ratio=1/1"
+            # Keep the scaled frames in system memory for virtual display drivers.
+            " ! identity drop-allocation=true"
             " ! gtk4paintablesink name=screen sync=false async=false"
             " video. ! queue leaky=downstream max-size-buffers=2"
             " ! appsink name=frames emit-signals=true sync=false async=false max-buffers=2 drop=true"
@@ -380,11 +537,13 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.last_video = time.monotonic()
 
     def stop_preview(self):
+        self.stop_monitor()
         if self.preview:
             self.dispose_pipeline(self.preview)
             self.preview = None
         self.device = self.audio = None
         self.mode = ""
+        self.last_audio = 0.0
         self.picture.set_paintable(None)
         self.meter.set_value(0)
 
@@ -409,17 +568,29 @@ class CaptureWindow(Gtk.ApplicationWindow):
                 self.note.set_label(f"Preview unavailable. {err}")
                 self.retry_after = now + 5
         receiving = bool(self.preview and fps > 0)
-        self.hint.set_visible(not receiving)
+        self.empty_preview.set_visible(not receiving)
         if receiving:
             caps = self.preview.get_by_name("input").get_static_pad("src").get_current_caps()
             if caps:
                 mode = caps.get_structure(0)
                 self.mode = f"{mode.get_value('width')} × {mode.get_value('height')}"
-            self.status.set_label(f"{self.mode}   ·   {fps:.0f} fps received")
+            self.status.set_label(self.mode)
+            self.signal_detail.set_label(f"{fps:.0f} fps received")
         else:
             status, hint = self.waiting_for_video(device)
             self.status.set_label(status)
+            self.signal_detail.set_label("")
+            self.empty_title.set_label(status)
             self.hint.set_label(hint)
+        live_audio = bool(self.preview and now - self.last_audio <= 1.5)
+        self.audio_status.set_label("Audio available" if live_audio else "Waiting for audio")
+        self.listen.set_sensitive(live_audio)
+        self.monitor_volume.set_sensitive(live_audio)
+        if not live_audio:
+            self.stop_monitor()
+            self.meter.set_value(0)
+        self.snapshot.set_sensitive(receiving and not self.snapshot_busy and not self.control_pending)
+        self.update_record_stats(now)
         self.record.set_sensitive(
             not self.stop_pending and not self.control_pending and (receiving or self.recording is not None)
         )
@@ -429,7 +600,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         if self.recording:
             self.stop_recording()
             return
-        if not self.preview:
+        if not self.preview or self.control_pending:
             return
         try:
             caps = self.preview.get_by_name("frames").get_static_pad("sink").get_current_caps()
@@ -439,20 +610,30 @@ class CaptureWindow(Gtk.ApplicationWindow):
             audio_caps = None
             if audio_frames and time.monotonic() - self.last_audio < 1:
                 audio_caps = audio_frames.get_static_pad("sink").get_current_caps()
-            destination = self.folder / f"Capture-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}.mkv"
+            destination = self.new_capture_path("Capture", self.container)
+            partial = destination.with_suffix(f".{self.container}.partial")
+            muxer = "mp4mux" if self.container == "mp4" else "matroskamux"
+            audio_encoder = (
+                "avenc_aac perfect-timestamp=true ! aacparse"
+                if self.container == "mp4" else "opusenc perfect-timestamp=true"
+            )
+            quantizer = QUALITY[self.quality][1]
             pipeline = Gst.parse_launch(
                 "appsrc name=input is-live=true format=time max-buffers=8"
-                " max-bytes=0 leaky-type=downstream ! videoconvert"
+                " max-bytes=0 leaky-type=downstream"
+                " ! videorate skip-to-first=true max-duplication-time=250000000 ! videoconvert"
                 " ! video/x-raw,format=I420 ! x264enc speed-preset=ultrafast tune=zerolatency"
+                f" pass=qual quantizer={quantizer}"
                 " ! h264parse ! queue ! mux.video_0"
-                " matroskamux name=mux ! filesink name=file"
+                f" {muxer} name=mux ! filesink name=file"
                 + (" appsrc name=audio is-live=true format=time max-buffers=32"
-                   " max-bytes=0 leaky-type=downstream ! audioconvert ! opusenc ! queue ! mux.audio_0"
+                   " max-bytes=0 leaky-type=downstream ! audiorate skip-to-first=true tolerance=1000000"
+                   f" ! audioconvert ! {audio_encoder} ! queue ! mux.audio_0"
                    if audio_caps else "")
             )
             source = pipeline.get_by_name("input")
             source.set_property("caps", caps)
-            pipeline.get_by_name("file").set_property("location", str(destination.with_suffix(".mkv.partial")))
+            pipeline.get_by_name("file").set_property("location", str(partial))
             audio = pipeline.get_by_name("audio")
             if audio:
                 audio.set_property("caps", audio_caps)
@@ -464,11 +645,27 @@ class CaptureWindow(Gtk.ApplicationWindow):
             self.note.set_label(f"Recording could not start. {err}")
             return
         self.destination, self.recording = destination, pipeline
+        self.record_partial = partial
+        self.record_started = time.monotonic()
         self.record_origin = origin
         self.record_input = source
         self.record_audio = audio
         self.note.set_label(f"Recording {destination.name}" + ("" if audio else " (video only)"))
         self.record.set_label("Stop recording")
+        self.record.add_css_class("active")
+        self.update_record_stats(self.record_started)
+
+    def update_record_stats(self, now):
+        if self.record_started is None:
+            self.record_stats.set_label("")
+            return
+        hours, remainder = divmod(int(now - self.record_started), 3600)
+        minutes, seconds = divmod(remainder, 60)
+        try:
+            size = self.record_partial.stat().st_size
+        except OSError:
+            size = 0
+        self.record_stats.set_label(f"{hours:02d}:{minutes:02d}:{seconds:02d}   {GLib.format_size(size)}")
 
     def stop_recording(self):
         if not self.stop_pending:
@@ -491,8 +688,11 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.dispose_pipeline(self.recording)
         self.recording = None
         self.stop_pending = False
+        self.record_started = None
         self.record.set_label("Record")
-        temporary = self.destination.with_suffix(".mkv.partial")
+        self.record.remove_css_class("active")
+        self.update_record_stats(time.monotonic())
+        temporary = self.record_partial
         try:
             if not error and temporary.stat().st_size:
                 temporary.rename(self.destination)
@@ -515,7 +715,12 @@ class CaptureWindow(Gtk.ApplicationWindow):
             GLib.log_default_handler("OpenCapture", GLib.LogLevelFlags.LEVEL_WARNING, debug or error.message, None)
             if pipeline == self.recording:
                 self.finish_recording(error.message)
+            elif pipeline == self.monitor_pipeline:
+                self.stop_monitor()
+                self.note.set_label(f"Audio monitor stopped. {error.message}")
             elif pipeline == self.preview:
+                if self.recording:
+                    self.stop_recording()
                 self.stop_preview()
                 self.note.set_label(f"Preview interrupted. {error.message}")
                 self.retry_after = time.monotonic() + 5
@@ -534,6 +739,10 @@ class CaptureWindow(Gtk.ApplicationWindow):
             self.stop_recording()
             return True
         self.stop_preview()
+        self.closed = True
+        with self.snapshot_lock:
+            self.snapshot_target = None
+        GLib.source_remove(self.tick_source)
         return False
 
 

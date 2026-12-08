@@ -4,7 +4,7 @@
 
 OpenCapture is an independent project based on [elgato4k-linux](https://github.com/13bm/elgato4k-linux). The goal is a desktop app for previewing and recording HDMI sources and configuring the capture card from one window.
 
-The current build provides a Rust capture engine, hardware controls for the Elgato 4K X and 4K S, and an OBS bridge for the 4K X. The desktop prototype includes a GTK preview, capture diagnostics, and local MKV recording. The existing CLI is still called `elgato4k-linux`, and the maintenance commands below use that name.
+OpenCapture includes a GTK desktop app, a Rust capture engine, hardware controls for the Elgato 4K X and 4K S, and an OBS bridge for the 4K X. The maintenance commands below use the `elgato4k-linux` CLI.
 
 The [Arch/CachyOS package recipe](packaging/arch/PKGBUILD) adds OpenCapture to
 the application menu and enables the bridge at boot. It requires the headers
@@ -21,6 +21,17 @@ Use **Device settings** to choose an automatic or fixed SDR capture preset
 for both OpenCapture and OBS. Applying a preset restarts the bridge. Choose
 **Automatic** to return to the bridge's normal configuration.
 
+Press **Record** to save video and available HDMI audio. The toolbar shows the
+elapsed time and current file size. **Recording settings** lets you choose the
+save folder, video quality, and container for the next recording. MKV uses
+H.264 and Opus. MP4 uses H.264 and AAC.
+
+Use **Snapshot** to save a PNG at the bridge's video resolution, including
+during a recording. **Library** lists recent recordings and snapshots in your
+current save folder and opens them with your default apps. Turn on **Monitor**
+to listen to HDMI audio through your desktop output. The monitoring volume
+only changes local playback. Press **F11** to enlarge the preview.
+
 ## Desktop roadmap
 
 The 4K X bridge is a system service. Once installed, it starts at boot before
@@ -36,7 +47,7 @@ system change requires administrator access, use the desktop authentication
 prompt. Keep ordinary preview and recording unprivileged.
 
 1. **Preview.** Detect the 4K X, show the negotiated USB speed and available modes, and display live video with an audio meter. Show received frame rate separately from the selected mode.
-2. **Record.** Add one-click local recording with audio, a destination picker, and visible capture and encoder drop counts. Start with SDR and validate sustained 1080p60 and 4K60 on native Linux.
+2. **Record.** Show capture and encoder drop counts and validate sustained 1080p60 and 4K60 on native Linux.
 3. **Configure.** Bring the existing card controls into a device panel. Keep settings that interrupt capture, such as a USB mode change, behind a clear confirmation.
 4. **Expand.** Verify high frame rate and HDR modes independently, then add hardware encoding and packaging for more Linux distributions.
 
