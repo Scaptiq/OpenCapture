@@ -35,7 +35,7 @@ pub use daemon::{
     DaemonConfig, install_plug_and_play, parse_size_pair, run_daemon, uninstall_plug_and_play,
 };
 pub use device::ElgatoDevice;
-pub use diagnostics::diagnose_capture;
+pub use diagnostics::{diagnose_capture, report_capture_modes};
 pub use error::ElgatoError;
 pub use settings::{
     AudioInput, CustomEdidMode, DeviceModel, EdidRangePolicy,

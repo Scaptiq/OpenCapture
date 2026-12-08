@@ -39,7 +39,7 @@ BRIDGE_MESSAGES = {
     "mode-error": ("Capture mode unavailable", "Choose another preset in Device settings."),
     "hdr-loopback-error": (
         "HDR10 video device unavailable",
-        "Install the OpenCapture HDR loopback package and restart Linux, or select an SDR preset.",
+        "Restart Linux to load the OpenCapture driver, or select an SDR preset.",
     ),
     "hdr-control-error": ("Could not configure HDR10", "Check the USB connection. The bridge will retry."),
     "opening": ("Opening the capture card", "Wait for the bridge to open the video stream."),
@@ -258,6 +258,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.stop_pending = self.close_pending = False
         self.control_pending = False
         self.frame_count = self.last_count = 0
+        self.received_fps = 0.0
         self.last_sample = time.monotonic()
         self.last_video = self.last_audio = 0.0
         self.mode = ""
@@ -433,17 +434,8 @@ class CaptureWindow(Gtk.ApplicationWindow):
 
         dialog.select_folder(parent, None, selected)
 
-    def show_diagnostics(self, _button):
-        dialog = Gtk.Window(title="Capture diagnostics", modal=True, transient_for=self, destroy_with_parent=True)
-        dialog.set_default_size(650, 310)
-        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        for side in ("top", "bottom", "start", "end"):
-            getattr(content, f"set_margin_{side}")(18)
-        dialog.set_child(content)
-        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
-        content.append(scroll)
-        area = Gtk.Label(xalign=0, yalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, selectable=True)
-        scroll.set_child(area)
+    def diagnostics_summary(self):
+        frame_rate = f"{self.received_fps:.1f} fps" if self.received_fps else "Waiting for frames"
         info = [
             f"Bridge service: {self.bridge_state.get('ActiveState', 'Unknown')}",
             f"Service substate: {self.bridge_state.get('SubState') or 'Unknown'}",
@@ -452,11 +444,14 @@ class CaptureWindow(Gtk.ApplicationWindow):
             f"Configured capture preset: {configured_capture_preset(self.bridge_state)}",
             f"Preview device: {bridge_device() or 'Unavailable'}",
             f"Video mode: {self.mode or 'Waiting for frames'}",
+            f"Received frame rate: {frame_rate}",
             f"Dynamic range: {'HDR10 capture' if self.hdr_input else 'SDR capture'}"
             if self.mode else "Dynamic range: Waiting for frames",
             f"HDMI audio: {self.audio or 'Unavailable'}",
             f"Recording folder: {self.folder}",
         ]
+        if self.record_backend:
+            info.append(f"Recording encoder: {self.record_backend}")
         node = usb_card()
         if node:
             try:
@@ -479,17 +474,88 @@ class CaptureWindow(Gtk.ApplicationWindow):
                 f"{heading} timing drops: {timing_drops}",
                 f"{heading} repeated frames: {repeats}",
             ))
-        diagnostics = "\n".join(info)
-        area.set_text(diagnostics)
-        copy = Gtk.Button(label="Copy diagnostics", halign=Gtk.Align.END)
+        return "\n".join(info)
+
+    def show_diagnostics(self, _button):
+        dialog = Gtk.Window(title="Capture diagnostics", modal=True, transient_for=self, destroy_with_parent=True)
+        dialog.set_default_size(650, 420)
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        for side in ("top", "bottom", "start", "end"):
+            getattr(content, f"set_margin_{side}")(18)
+        dialog.set_child(content)
+        pages = Gtk.Stack(vexpand=True)
+        switcher = Gtk.StackSwitcher(stack=pages, halign=Gtk.Align.START)
+        content.append(switcher)
+        content.append(pages)
+
+        def add_page(name, title):
+            scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+            label = Gtk.Label(xalign=0, yalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, selectable=True)
+            scroll.set_child(label)
+            pages.add_titled(scroll, name, title)
+            return label
+
+        summary = add_page("capture", "Capture")
+        modes = add_page("usb", "Advertised USB modes")
+        modes.add_css_class("monospace")
+        buttons = Gtk.Box(spacing=8)
+        refresh = Gtk.Button(label="Refresh", hexpand=True, halign=Gtk.Align.START)
+        copy = Gtk.Button(label="Copy diagnostics")
+        buttons.append(refresh)
+        buttons.append(copy)
+        content.append(buttons)
+        read_cancel = Gio.Cancellable()
+
+        def closed(_dialog):
+            read_cancel.cancel()
+            return False
+
+        dialog.connect("close-request", closed)
+
+        def show_report(text):
+            modes.set_text(text)
+            refresh.set_sensitive(True)
+            copy.set_sensitive(True)
+
+        def read_report(_button):
+            refresh.set_sensitive(False)
+            copy.set_sensitive(False)
+            copy.set_label("Copy diagnostics")
+            summary.set_text(self.diagnostics_summary())
+            modes.set_text("Reading advertised USB modes…")
+            try:
+                child = Gio.Subprocess.new(
+                    ["/usr/bin/elgato4k-linux", "--capture-modes"],
+                    Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE,
+                )
+            except GLib.Error as err:
+                show_report(f"USB mode report unavailable. {err.message}")
+                return
+
+            def read_finished(process, result):
+                if read_cancel.is_cancelled():
+                    return
+                try:
+                    _ok, stdout, stderr = process.communicate_utf8_finish(result)
+                    if process.get_successful() and stdout:
+                        show_report(stdout.strip())
+                    else:
+                        detail = (stderr or "").strip()
+                        show_report(f"USB mode report unavailable. {detail}".rstrip())
+                except GLib.Error as err:
+                    show_report(f"USB mode report unavailable. {err.message}")
+
+            child.communicate_utf8_async(None, read_cancel, read_finished)
 
         def copy_diagnostics(button):
+            diagnostics = f"{summary.get_text()}\n\nAdvertised USB modes\n{modes.get_text()}"
             dialog.get_clipboard().set(diagnostics)
             button.set_label("Copied")
 
+        refresh.connect("clicked", read_report)
         copy.connect("clicked", copy_diagnostics)
-        content.append(copy)
         dialog.present()
+        read_report(refresh)
 
     def new_capture_path(self, prefix, extension, folder=None):
         output = self.folder if folder is None else folder
@@ -950,6 +1016,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
                 self._preview_error = str(err)
                 self.retry_after = now + 5
         receiving = bool(self.preview and fps > 0)
+        self.received_fps = fps if receiving else 0.0
         self.empty_preview.set_visible(not receiving)
         if receiving:
             self._preview_error = None

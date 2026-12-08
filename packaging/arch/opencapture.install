@@ -72,17 +72,13 @@ migrate_legacy_bridge() {
         systemctl reenable "$service" || true
         return 1
     fi
-    printf 'OpenCapture migrated the legacy bridge. Backups: %s. Reboot to load both video outputs.\n' "$backup"
+    printf 'OpenCapture migrated the legacy bridge. Backups: %s. Restart Linux to load its video outputs.\n' "$backup"
 }
 
 post_install() {
     migrate_legacy_bridge || return 1
-    if [ -d /run/systemd/system ]; then
-        systemctl daemon-reload
-        systemctl enable --now elgato4k-capture.service
-    else
-        systemctl enable elgato4k-capture.service
-    fi
+    # DKMS builds the module in a post-transaction hook, after this script.
+    systemctl enable elgato4k-capture.service
 }
 
 post_upgrade() {

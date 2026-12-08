@@ -21,7 +21,7 @@ The system bridge starts at boot so OBS can receive video with OpenCapture close
 | Preview | Live picture, HDMI audio meter, playback monitoring, fullscreen, and PNG snapshots |
 | Record | H.264 SDR or HEVC Main 10 HDR in MKV or MP4, with HDMI audio and a local recording library |
 | Configure | Select capture presets, HDMI range, EDID source, hardware tone mapping, or USB speed. Enable or disable the 4K X's custom EDID preset. |
-| Diagnose | See the USB link, selected preset, incoming frame rate, and recording frame adjustments |
+| Diagnose | See advertised USB modes, negotiated link speed, incoming frame rate, and recording frame adjustments |
 | Use OBS | Capture from the independent **Elgato 4K X (Bridge)** V4L2 source |
 
 Hardware encoding uses Mesa VA-API on supported AMD GPUs or NVENC on supported
@@ -30,16 +30,18 @@ recording panel shows the current encoder during capture.
 
 ## Install on Arch or CachyOS
 
+One OpenCapture package includes the desktop app, the OBS bridge, and the HDR
+loopback driver.
+
 1. Open a successful **Release** workflow run and download
-   **opencapture-arch-packages** from its artifacts. Extract the archive and keep
-   the x86-64 desktop package and the optional HDR package together.
+   **opencapture-arch** from its artifacts. Extract the
+   `opencapture-<version>-<release>-x86_64.pkg.tar.zst` file.
    [GitHub builds](https://github.com/Scaptiq/OpenCapture/actions/workflows/release.yml)
 2. In Octopi, install the kernel headers that match your running kernel. Use
-   **File &rarr; Install local package** to install
-   `opencapture-<version>-<release>-x86_64.pkg.tar.zst`.
-3. Open **OpenCapture** from the application menu. If the preview device is
-   unavailable after installation or a loopback upgrade, restart Linux to
-   load the module built by DKMS.
+   **File &rarr; Install local package** to install the OpenCapture file.
+   Confirm replacement of any existing v4l2loopback DKMS package when prompted.
+3. Restart Linux to load the driver built by DKMS, then open **OpenCapture**
+   from the application menu.
 
 HDMI audio uses the desktop session's existing PulseAudio or PipeWire
 PulseAudio service. For setup or device changes that need administrator access,
@@ -59,15 +61,16 @@ using that input so the bridge can retry. High-rate SDR presets include
 matching OBS source format and recording frame rate.
 [Elgato's capture format matrix](https://help.elgato.com/hc/en-us/articles/23479175821069-Elgato-Game-Capture-4K-X-Supported-Resolutions-and-Frame-Rates)
 
+Open **Diagnostics** and select **Advertised USB modes** to see which formats,
+resolutions, and frame rates the card currently advertises. **Capture** shows
+the frame rate received by the app.
+
 ## Capture in HDR10
 
-1. Install the matching `opencapture-v4l2loopback-dkms-*-any.pkg.tar.zst`
-   in Octopi, confirm the replacement of the standard loopback package,
-   and restart Linux. [HDR package details](packaging/arch/hdr-loopback/README.md)
-2. Enable HDR10 on your HDMI source and select **Automatic HDR10** or a
+1. Enable HDR10 on your HDMI source and select **Automatic HDR10** or a
    fixed HDR10 preset. The 4K30, 1440p60, and 1080p120 HDR10 modes need
    a 10 Gbps USB link.
-3. Record in OpenCapture to keep the 10-bit BT.2020/PQ video. The app preview,
+2. Record in OpenCapture to keep the 10-bit BT.2020/PQ video. The app preview,
    PNG snapshots, and standard OBS bridge use an SDR tone map.
 
 For the capture card's own HDR-to-SDR conversion, use an SDR preset and set

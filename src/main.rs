@@ -55,6 +55,7 @@ fn print_usage() {
     println!("    --device <MODEL>            Select 4k-x or 4k-s for status, firmware, or settings");
     println!("                                Place this option before the command");
     println!("    --diagnose                  Inspect USB link and V4L2 formats without detaching drivers");
+    println!("    --capture-modes             List advertised 4K X capture modes from cached USB descriptors");
     println!("    --capture                   High-throughput USB bulk capture/bridge (4K X only)");
     println!("                                Options: --format <nv12|mjpg|yuyv|yu12|bgr3|p010>");
     println!("                                         --size <WxH> --fps <N>");
@@ -421,7 +422,12 @@ fn parse_device_selector(args: &[String]) -> Result<(Option<DeviceModel>, &[Stri
             || remaining.iter().any(|arg| {
                 matches!(
                     arg.as_str(),
-                    "--capture" | "--daemon" | "--diagnose" | "--install" | "--uninstall"
+                    "--capture"
+                        | "--capture-modes"
+                        | "--daemon"
+                        | "--diagnose"
+                        | "--install"
+                        | "--uninstall"
                 )
             }))
     {
@@ -430,9 +436,7 @@ fn parse_device_selector(args: &[String]) -> Result<(Option<DeviceModel>, &[Stri
     Ok((model, remaining))
 }
 
-fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let command_line: Vec<String> = std::env::args().collect();
-
+fn run(command_line: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if command_line.len() < 2 || command_line.iter().any(|a| a == "--help" || a == "-h") {
         print_usage();
         return Ok(());
@@ -454,6 +458,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         diagnose_capture()?;
         return Ok(());
     }
+    if args.iter().any(|a| a == "--capture-modes") {
+        if args.len() != 1 {
+            return Err("--capture-modes must be used alone".into());
+        }
+        report_capture_modes()?;
+        return Ok(());
+    }
     if args.iter().any(|a| a == "--install") {
         if args.len() != 1 {
             return Err("--install must be used alone".into());
@@ -469,12 +480,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if args.iter().any(|a| a == "--daemon") {
-        let (config_path, overrides) = parse_daemon_args(&command_line)?;
+        let (config_path, overrides) = parse_daemon_args(command_line)?;
         run_daemon(config_path.as_deref(), &overrides)?;
         return Ok(());
     }
     if args.iter().any(|a| a == "--capture") {
-        let opts = parse_capture_options(&command_line)?;
+        let opts = parse_capture_options(command_line)?;
         run_capture(&opts)?;
         return Ok(());
     }
@@ -603,9 +614,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn main() -> ExitCode {
-    match run() {
+    let command_line: Vec<String> = std::env::args().collect();
+    match run(&command_line) {
         Ok(()) => {
-            check_for_update();
+            if command_line.get(1).is_none_or(|option| option != "--capture-modes") {
+                check_for_update();
+            }
             ExitCode::SUCCESS
         }
         Err(error) => {

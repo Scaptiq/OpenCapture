@@ -60,12 +60,12 @@ if [[ $1 == capture-mode ]]; then
     esac
     if [[ $2 == hdr-* ]]; then
         if ! /usr/bin/grep -q -e '-opencapture$' /sys/module/v4l2loopback/version 2>/dev/null; then
-            printf 'HDR10 needs the OpenCapture HDR loopback package. Install it and restart Linux before selecting an HDR10 preset.\n' >&2
+            printf 'Restart Linux to load the OpenCapture driver. If HDR10 is still unavailable, install the matching kernel headers and reinstall OpenCapture.\n' >&2
             exit 1
         fi
         for label in 'OpenCapture HDR Conversion' 'OpenCapture SDR Preview'; do
             if ! /usr/bin/grep -q -Fx -e "$label" /sys/class/video4linux/video*/name 2>/dev/null; then
-                printf 'The HDR loopbacks are unavailable. Restart Linux after installing the current OpenCapture HDR loopback package.\n' >&2
+                printf 'The HDR loopbacks are unavailable. Restart Linux to load the OpenCapture loopbacks.\n' >&2
                 exit 1
             fi
         done

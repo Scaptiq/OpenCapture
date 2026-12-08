@@ -1,23 +1,38 @@
 # Build from a full OpenCapture checkout.
 pkgname=opencapture
 pkgver=0.1.0
-pkgrel=25
+pkgrel=26
 pkgdesc='Desktop HDMI capture and independent OBS bridge for the Elgato 4K X'
 arch=('x86_64')
 url='https://github.com/Scaptiq/OpenCapture'
-license=('GPL-3.0-or-later')
+license=('GPL-3.0-or-later' 'GPL-2.0-or-later')
 depends=('gtk4>=4.20' 'python' 'python-gobject' 'libusb' 'gst-plugin-gtk4' 'gst-plugins-base'
          'gst-plugins-good' 'gst-plugins-bad' 'gst-plugins-ugly' 'gst-libav' 'gst-plugin-va' 'ffmpeg'
-         'v4l2loopback-dkms' 'libpulse' 'polkit')
+         'dkms' 'libpulse' 'polkit')
 makedepends=('cargo')
 optdepends=('linux-cachyos-headers: DKMS headers for the standard CachyOS kernel'
             'linux-headers: DKMS headers for the standard Arch Linux kernel'
             'pipewire-pulse: HDMI audio on a PipeWire desktop'
             'pulseaudio: HDMI audio on a PulseAudio desktop'
             'nvidia-utils: NVIDIA NVENC for H.264 and HEVC recording'
-            'mesa: AMD VA-API driver for H.264 and HEVC recording'
-            'opencapture-v4l2loopback-dkms: P010 loopback for HDR10 capture')
+            'mesa: AMD VA-API driver for H.264 and HEVC recording')
 install=opencapture.install
+_loopbackver=0.15.4
+_dkmsver="$_loopbackver.opencapture3"
+provides=("v4l2loopback-dkms=$_loopbackver" "opencapture-v4l2loopback-dkms=$_loopbackver-2"
+          'V4L2LOOPBACK-MODULE')
+conflicts=('v4l2loopback-dkms' 'opencapture-v4l2loopback-dkms')
+replaces=('opencapture-v4l2loopback-dkms')
+source=("v4l2loopback-$_loopbackver.tar.gz::https://codeload.github.com/v4l2loopback/v4l2loopback/tar.gz/refs/tags/v$_loopbackver"
+        'p010.patch')
+sha256sums=('21a17702648aa6a937b88a93bd71ef9f547815ead28719cafcfcc247396643dc'
+            '438ceec11f0451b3bed834e1764edb7f7232d2e23f933a2d817c4f7ee9088933')
+
+prepare() {
+    cd "v4l2loopback-$_loopbackver"
+    patch -Np1 -i "$srcdir/p010.patch"
+    sed -i "s/^PACKAGE_VERSION=.*/PACKAGE_VERSION=\"$_dkmsver\"/" dkms.conf
+}
 
 build() {
     cargo build --locked --release --no-default-features \
@@ -42,4 +57,11 @@ package() {
     install -Dm644 "$startdir/opencapture-loopback.conf" "$pkgdir/usr/lib/modprobe.d/opencapture-loopback.conf"
     install -Dm644 "$startdir/70-opencapture.rules" "$pkgdir/usr/lib/udev/rules.d/70-opencapture.rules"
     install -Dm644 "$project/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+
+    cd "v4l2loopback-$_loopbackver"
+    local dkms_source="$pkgdir/usr/src/v4l2loopback-$_dkmsver"
+    install -d "$dkms_source"
+    install -m644 Kbuild Makefile dkms.conf v4l2loopback.c v4l2loopback.h \
+        v4l2loopback_formats.h "$dkms_source/"
+    install -Dm644 COPYING "$pkgdir/usr/share/licenses/$pkgname/v4l2loopback-COPYING"
 }

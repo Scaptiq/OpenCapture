@@ -6,7 +6,14 @@ hardware, firmware, USB link or recording application does not support.
 
 ## 1. Diagnose on the capture host
 
-Install `v4l-utils` using your distribution's package manager, then run:
+In OpenCapture, open **Diagnostics** and select **Advertised USB modes**.
+The report includes the negotiated link and the formats, sizes, and frame
+rates from the device's cached UVC descriptors. The **Capture** tab shows
+the app's received frame rate. The same USB report is available through
+`elgato4k-linux --capture-modes`.
+
+To inspect video nodes exposed by the kernel's UVC driver, install
+`v4l-utils` using your distribution's package manager, then run:
 
 ```bash
 elgato4k-linux --diagnose

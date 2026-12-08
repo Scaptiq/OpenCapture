@@ -30,7 +30,7 @@ def video_node(label):
                 return Path("/dev") / path.name
         except OSError:
             continue
-    raise RuntimeError(f"Missing video loopback: {label}. Install the HDR loopback package and restart Linux.")
+    raise RuntimeError(f"Missing video loopback. Restart Linux to load {label}.")
 
 
 def configure_p010(writer, info):

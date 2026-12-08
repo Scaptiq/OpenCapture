@@ -125,6 +125,15 @@ sudo elgato4k-linux --capture --format nv12 --size 2560x1440 --fps 60 --v4l2-out
 
 ### Command Reference
 
+#### `--capture-modes`
+
+List the formats, resolutions, and advertised frame rates for connected 4K X
+cards alongside each card's negotiated USB link speed. The command reads cached
+Linux USB descriptors while OpenCapture or OBS is running. It works without
+claiming the capture card or opening a V4L2 node. A format without discrete
+frame rates is identified in the report. Advertised rates describe the card's
+USB modes. The current HDMI signal and sustained capture rate may differ.
+
 #### `--device <4k-x|4k-s>`
 
 Place this option first to target the first connected card of the selected
