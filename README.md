@@ -51,6 +51,16 @@ To use the card's hardware HDR-to-SDR conversion, select an SDR preset and
 apply **HDR to SDR tone mapping · On**. An applied device setting restarts the
 system bridge and can interrupt preview and OBS.
 
+For a VMware test with the 4K X connected to the Windows host, OBS can send
+HEVC Main 10 and AAC in MPEG-TS to UDP port 24581 on the guest's VMnet address.
+Set the OBS keyframe interval to one second for a short wait when starting a
+recording. The guest receiver runs with the desktop user's audio and video
+permissions and takes its VMnet address through `--listen`. Start it from
+`/usr/lib/opencapture/vmnet_ingress.py` using Python. Keep USB passthrough
+disabled for this setup. OpenCapture shows **Source quality** while the relay
+is present. Both MKV and MP4 retain the source HEVC and AAC streams. Preview
+decoding and tone mapping run separately from the recording path.
+
 ## Desktop roadmap
 
 The 4K X bridge is a system service. Once installed, it starts at boot before
