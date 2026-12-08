@@ -84,6 +84,10 @@ of encoded frames sent to the file muxer. Diagnostics reports when the
 recording feed queue filled up and how many frames were dropped or repeated
 farther along the recording path.
 
+If an interrupted recording leaves a partial file, select **Recover copy** in
+**Library** to save any playable video and audio as a separate recording. The
+partial file stays in the capture folder. MP4 recovery requires a readable index.
+
 **OBS and driver** shows whether the bridge is enabled at boot, the status of
 the independent HDR tone mapper, the installed and loaded loopback module, and
 the current modes of the named V4L2 devices. **Copy diagnostics** includes all

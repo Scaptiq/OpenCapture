@@ -1,4 +1,4 @@
-"""List completed captures in the selected recording folder."""
+"""List completed captures and recover playable partial recordings."""
 
 from datetime import datetime
 from heapq import nlargest
@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import re
 import stat
+import subprocess
+from tempfile import TemporaryDirectory
 from threading import Thread
 
 import gi
@@ -15,12 +17,22 @@ from gi.repository import Gio, GLib, Gtk, Pango
 
 
 _CAPTURE_NAME = re.compile(
-    r"(?P<kind>Capture|Snapshot)-(?P<timestamp>\d{8}-\d{6})-[0-9a-f]{8}\.(?P<extension>mkv|mp4|png)"
+    r"(?P<kind>Capture|Snapshot)-(?P<timestamp>\d{8}-\d{6})-[0-9a-f]{8}"
+    r"(?P<recovered>-recovered)?\.(?P<extension>mkv|mp4|png)(?P<partial>\.partial)?"
 )
 _RECENT_LIMIT = 40
 
 
-def _recent_captures(folder):
+def _recovery_target(path):
+    capture = path.with_suffix("")
+    return capture.with_stem(f"{capture.stem}-recovered")
+
+
+def _active_partial(parent):
+    return parent.record_partial if getattr(parent, "recording", None) else None
+
+
+def _recent_captures(folder, active=None):
     with os.scandir(folder) as entries:
         def captures():
             for entry in entries:
@@ -30,21 +42,68 @@ def _recent_captures(folder):
                 extension = match["extension"]
                 if (match["kind"] == "Snapshot") != (extension == "png"):
                     continue
+                path = Path(entry.path)
+                if match["partial"]:
+                    if extension == "png" or match["recovered"] or path == active:
+                        continue
+                    if path.with_suffix("").exists() or _recovery_target(path).exists():
+                        continue
                 try:
                     metadata = entry.stat(follow_symlinks=False)
                     created = datetime.strptime(match["timestamp"], "%Y%m%d-%H%M%S")
                 except (FileNotFoundError, ValueError):
                     continue
                 if stat.S_ISREG(metadata.st_mode) and metadata.st_size > 0:
-                    yield created, metadata.st_mtime_ns, Path(entry.path), metadata.st_size
+                    yield created, metadata.st_mtime_ns, path, metadata.st_size
 
         return nlargest(_RECENT_LIMIT, captures(), key=lambda item: (item[0], item[1], item[2].name))
+
+
+def _recover_recording(path):
+    destination = _recovery_target(path)
+    demuxer = "mov" if destination.suffix == ".mp4" else "matroska"
+    options = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(path, options), "rb") as source, TemporaryDirectory(
+        dir=path.parent, prefix=".opencapture-recovery-"
+    ) as working:
+        initial = os.fstat(source.fileno())
+        if not stat.S_ISREG(initial.st_mode) or not initial.st_size:
+            raise RuntimeError("The partial recording is empty or unavailable.")
+        # Give FFmpeg the checked file, even if its directory entry is moved.
+        source_ref = f"/proc/self/fd/{source.fileno()}"
+        candidate = Path(working) / destination.name
+        remux = subprocess.run(
+            ["/usr/bin/ffmpeg", "-v", "error", "-nostdin", "-n", "-f", demuxer,
+             "-protocol_whitelist", "file", "-i", source_ref,
+             "-map", "0:v:0", "-map", "0:a?", "-c", "copy", str(candidate)],
+            pass_fds=(source.fileno(),), capture_output=True, text=True, errors="replace",
+        )
+        if remux.returncode:
+            if "moov atom not found" in remux.stderr:
+                raise RuntimeError("This MP4 has no readable index. Its video cannot be recovered here.")
+            raise RuntimeError("Could not read the partial recording or write a recovered copy.")
+        final = os.fstat(source.fileno())
+        if (initial.st_size, initial.st_mtime_ns) != (final.st_size, final.st_mtime_ns):
+            raise RuntimeError("The file changed during recovery. Stop recording before trying again.")
+        checked = subprocess.run(
+            ["/usr/bin/ffmpeg", "-v", "error", "-nostdin", "-abort_on", "empty_output", "-i", str(candidate),
+             "-map", "0:v:0", "-frames:v", "1", "-f", "null", "-"],
+            capture_output=True,
+        )
+        if checked.returncode:
+            raise RuntimeError("No playable video was found in the partial recording.")
+        recovered_size = candidate.stat().st_size
+        Gio.File.new_for_path(str(candidate)).move(
+            Gio.File.new_for_path(str(destination)), Gio.FileCopyFlags.NONE, None, None,
+        )
+    return destination, recovered_size
 
 
 class _CaptureLibrary(Gtk.Window):
     def __init__(self, parent, folder):
         super().__init__(title="Capture library", transient_for=parent, destroy_with_parent=True)
         self.folder = Path(folder)
+        self.active_at_open = _active_partial(parent)
         self.closed = False
         self.set_default_size(620, 420)
         self.connect("close-request", self._closing)
@@ -92,7 +151,7 @@ class _CaptureLibrary(Gtk.Window):
 
     def _scan(self):
         try:
-            items = _recent_captures(self.folder)
+            items = _recent_captures(self.folder, self.active_at_open)
         except OSError as error:
             GLib.idle_add(self._loaded, [], error.strerror or str(error))
         else:
@@ -111,6 +170,7 @@ class _CaptureLibrary(Gtk.Window):
         return GLib.SOURCE_REMOVE
 
     def _row(self, created, path, size):
+        partial = path.suffix == ".partial"
         row = Gtk.ListBoxRow(activatable=False, selectable=False)
         line = Gtk.Box(spacing=12, margin_start=10, margin_end=10, margin_top=8, margin_bottom=8)
         row.set_child(line)
@@ -123,18 +183,55 @@ class _CaptureLibrary(Gtk.Window):
         name = Gtk.Label(label=path.name, xalign=0)
         name.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
         details.append(name)
-        summary = Gtk.Label(label=f"{created.strftime('%x %X')}  |  {GLib.format_size(size)}", xalign=0)
+        status = "Interrupted  |  " if partial else ""
+        summary = Gtk.Label(label=f"{status}{created.strftime('%x %X')}  |  {GLib.format_size(size)}", xalign=0)
         summary.set_ellipsize(Pango.EllipsizeMode.END)
         summary.add_css_class("dim-label")
         details.append(summary)
         line.append(details)
 
-        button = Gtk.Button(label="Open", valign=Gtk.Align.CENTER)
-        button.set_tooltip_text(f"Open {path.name}")
-        button.update_property([Gtk.AccessibleProperty.LABEL], [f"Open {path.name}"])
-        button.connect("clicked", lambda _button: self._open(path))
+        action = "Recover copy" if partial else "Open"
+        button = Gtk.Button(label=action, valign=Gtk.Align.CENTER)
+        button.set_tooltip_text(f"{action} · {path.name}")
+        button.update_property([Gtk.AccessibleProperty.LABEL], [f"{action} · {path.name}"])
+        if partial:
+            button.connect("clicked", lambda _button: self._recover(row, button, created, path))
+        else:
+            button.connect("clicked", lambda _button: self._open(path))
         line.append(button)
         return row
+
+    def _recover(self, row, button, created, path):
+        if path == _active_partial(self.get_transient_for()):
+            self._show_error("Stop recording before recovering this file.")
+            return
+        self.error.set_visible(False)
+        button.set_label("Recovering…")
+        button.set_sensitive(False)
+
+        def finish(recovered, error):
+            if self.closed:
+                return GLib.SOURCE_REMOVE
+            if error:
+                self._show_error(error)
+                button.set_label("Recover copy")
+                button.set_sensitive(True)
+            else:
+                destination, size = recovered
+                position = row.get_index()
+                self.listing.remove(row)
+                self.listing.insert(self._row(created, destination, size), position)
+            return GLib.SOURCE_REMOVE
+
+        def recover():
+            try:
+                recovered = _recover_recording(path)
+            except (OSError, RuntimeError, GLib.Error) as error:
+                GLib.idle_add(finish, None, str(error))
+            else:
+                GLib.idle_add(finish, recovered, None)
+
+        Thread(target=recover, name="opencapture-recovery").start()
 
     def _show_error(self, message):
         self.error.set_label(message)
@@ -157,7 +254,7 @@ class _CaptureLibrary(Gtk.Window):
 
 
 def show_recordings(parent, folder):
-    """Present a library of completed recordings and snapshots in *folder*."""
+    """Present the completed and interrupted captures in *folder*."""
     window = _CaptureLibrary(parent, folder)
     window.present()
     return window

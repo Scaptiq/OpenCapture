@@ -1312,7 +1312,10 @@ class CaptureWindow(Gtk.ApplicationWindow):
     def begin_recording(self, caps, destination, quantizer, *, relay=False, hardware=None, remaining=()):
         container = destination.suffix[1:]
         partial = destination.with_suffix(f".{container}.partial")
-        muxer = "mp4mux" if container == "mp4" else "matroskamux"
+        muxer = (
+            "mp4mux fragment-duration=2000 fragment-mode=first-moov-then-finalise"
+            if container == "mp4" else "matroskamux"
+        )
         relay_keyframe_time = None
         backend = None
         hardware_state = None
@@ -1475,7 +1478,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         partial = self.record_partial
         previous_backend = self.record_backend
         self.finish_recording(error)
-        recovery = f" Partial file: {partial.name}" if partial.exists() else ""
+        recovery = " Open Library to recover a copy of the partial recording." if partial.exists() else ""
         try:
             self.start_raw_recording(caps, destination, quantizer, remaining)
         except (GLib.Error, RuntimeError) as err:
@@ -1595,7 +1598,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         except OSError as err:
             error = str(err)
         if error:
-            recovery = f" Partial file: {temporary.name}" if temporary.exists() else ""
+            recovery = " Open Library to recover a copy of the partial recording." if temporary.exists() else ""
             self.note.set_label(f"Recording interrupted. {error}{recovery}")
         else:
             self.note.set_label(f"Saved {self.destination}")
