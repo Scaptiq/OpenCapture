@@ -216,6 +216,22 @@ pub fn find_loopback_device(sys_root: &Path, dev_root: &Path) -> Option<String> 
     find_labeled_loopback(sys_root, dev_root, BRIDGE_CARD_LABEL, Some("video10"))
 }
 
+fn uses_packaged_obs_output(
+    sys_root: &Path,
+    dev_root: &Path,
+    configured_output: Option<&str>,
+) -> bool {
+    let Some(output) = configured_output else {
+        return true;
+    };
+    // Legacy configurations can name the same output the package normally discovers.
+    // Use the label to distinguish it from a custom output at the fallback node number.
+    find_labeled_loopback(sys_root, dev_root, BRIDGE_CARD_LABEL, None)
+        .and_then(|bridge| fs::canonicalize(bridge).ok())
+        .zip(fs::canonicalize(output).ok())
+        .is_some_and(|(bridge, output)| bridge == output)
+}
+
 fn find_labeled_loopback(
     sys_root: &Path,
     dev_root: &Path,
@@ -522,7 +538,7 @@ pub fn run_daemon(
     let cfg = load_config_with_overrides(config_path, overrides)
         .inspect_err(|err| status.publish("config-error", err))?;
     let publish_hdr_obs = std::env::var("OPENCAPTURE_HDR_OBS").as_deref() == Ok("1")
-        && cfg.v4l2_out.is_none();
+        && overrides.v4l2_out.is_none();
     platform::install_signal_handlers();
 
     let mut announced_usb_wait = false;
@@ -602,7 +618,9 @@ pub fn run_daemon(
 
         let preview = find_labeled_loopback(sys_root, Path::new("/dev"), PREVIEW_CARD_LABEL, None)
             .filter(|device| device != &v4l2_dev);
-        let convert_hdr = format == CaptureFormat::P010 && publish_hdr_obs;
+        let convert_hdr = format == CaptureFormat::P010
+            && publish_hdr_obs
+            && uses_packaged_obs_output(sys_root, Path::new("/dev"), cfg.v4l2_out.as_deref());
         let conversion_input = convert_hdr
             .then(|| find_labeled_loopback(sys_root, Path::new("/dev"), HDR_CONVERSION_CARD_LABEL, None))
             .flatten();
@@ -1116,5 +1134,38 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_hdr_route_follows_the_labeled_obs_loopback() {
+        let root = std::env::temp_dir().join(format!("opencapture-hdr-route-{}", std::process::id()));
+        let sys_root = root.join("sys");
+        let sys_v4l = sys_root.join("class/video4linux");
+        let dev_root = root.join("dev");
+        // The conventional video10 may belong to a different virtual device.
+        fs::create_dir_all(sys_v4l.join("video10")).unwrap();
+        fs::create_dir_all(sys_v4l.join("video13")).unwrap();
+        fs::create_dir_all(&dev_root).unwrap();
+        fs::write(sys_v4l.join("video10/name"), "Custom output\n").unwrap();
+        fs::write(sys_v4l.join("video13/name"), BRIDGE_CARD_LABEL).unwrap();
+        let bridge = dev_root.join("video13");
+        let custom = dev_root.join("video10");
+        fs::write(&bridge, "").unwrap();
+        fs::write(&custom, "").unwrap();
+
+        assert!(uses_packaged_obs_output(&sys_root, &dev_root, None));
+        let cfg = DaemonConfig::parse(&format!("V4L2_OUT={}\n", bridge.display())).unwrap();
+        assert!(uses_packaged_obs_output(&sys_root, &dev_root, cfg.v4l2_out.as_deref()));
+        assert!(!uses_packaged_obs_output(&sys_root, &dev_root, custom.to_str()));
+        #[cfg(unix)]
+        {
+            let alias = dev_root.join("obs-output");
+            std::os::unix::fs::symlink(&bridge, &alias).unwrap();
+            assert!(uses_packaged_obs_output(&sys_root, &dev_root, alias.to_str()));
+            fs::remove_file(&bridge).unwrap();
+            assert!(!uses_packaged_obs_output(&sys_root, &dev_root, alias.to_str()));
+        }
+
+        fs::remove_dir_all(root).unwrap();
     }
 }

@@ -88,9 +88,15 @@ Native capture uses the card's USB configuration reset for encoder recovery
 and to release an established stream. Both paths wait for pending USB
 transfers to finish before releasing the streaming interface.
 
-### Plug-and-Play installation (`systemd` + `udev` + `v4l2loopback`)
+### System bridge installation
 
-Install `v4l2loopback-dkms` (and kernel headers if required by your distribution), then run `--install` once:
+The [OpenCapture package](../README.md#install-on-arch-or-cachyos) includes the
+driver and the boot-time bridge. For HDR10 capture it publishes an SDR feed to
+**Elgato 4K X (Bridge)**, including when a legacy `V4L2_OUT` path or symlink
+selects that same loopback.
+
+For a standalone CLI installation, install `v4l2loopback-dkms` and matching
+kernel headers using your package manager, then run `--install` once:
 
 ```bash
 # Arch / CachyOS
