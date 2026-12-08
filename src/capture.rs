@@ -12,6 +12,7 @@
 //! and writes clean frames to a `v4l2loopback` device, raw output/stdout, or a
 //! benchmark sink.
 
+use std::cell::RefCell;
 use std::fmt;
 use std::fs::OpenOptions;
 use std::io::{self, Write};
@@ -26,6 +27,7 @@ use std::time::{Duration, Instant};
 use rusb::ffi;
 use rusb::{Context, Device, DeviceHandle, Direction, TransferType, UsbContext};
 
+use crate::diagnostics::detect_hypervisor;
 use crate::error::ElgatoError;
 use crate::protocol::{PIDS_4KX, USB_TIMEOUT, VENDOR_ID};
 
@@ -659,7 +661,8 @@ pub(crate) mod platform {
 pub(crate) struct VideoStreamInfo {
     pub(crate) device: Device<Context>,
     pub(crate) pid: u16,
-    pub(crate) num_interfaces: u8,
+    configuration: u8,
+    interfaces: Vec<u8>,
     pub(crate) vs_interface: u8,
     pub(crate) bulk_endpoint: u8,
     pub(crate) modes: Vec<UvcVideoMode>,
@@ -679,7 +682,6 @@ pub(crate) fn find_4kx_video_stream(context: &Context) -> Result<VideoStreamInfo
         }
 
         let cfg = device.active_config_descriptor()?;
-        let num_interfaces = cfg.num_interfaces();
         for iface in cfg.interfaces() {
             for idesc in iface.descriptors() {
                 // Video Class (14), VideoStreaming Subclass (2)
@@ -691,7 +693,8 @@ pub(crate) fn find_4kx_video_stream(context: &Context) -> Result<VideoStreamInfo
                         return Ok(VideoStreamInfo {
                             device,
                             pid,
-                            num_interfaces,
+                            configuration: cfg.number(),
+                            interfaces: cfg.interfaces().map(|interface| interface.number()).collect(),
                             vs_interface: idesc.interface_number(),
                             bulk_endpoint: ep.address(),
                             modes,
@@ -704,42 +707,44 @@ pub(crate) fn find_4kx_video_stream(context: &Context) -> Result<VideoStreamInfo
     Err(ElgatoError::DeviceNotFound)
 }
 
-/// RAII guard that claims VideoStreaming Interface 1, optionally resets the
-/// USB configuration on exit so the bulk endpoint is never left wedged for
-/// `uvcvideo` or subsequent captures, and reattaches detached kernel drivers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UsbRecovery {
+    VideoEndpoint,
+    DeviceConfiguration,
+}
+
+fn usb_recovery(sys_root: &Path) -> UsbRecovery {
+    if detect_hypervisor(sys_root).is_some() {
+        UsbRecovery::VideoEndpoint
+    } else {
+        UsbRecovery::DeviceConfiguration
+    }
+}
+
+/// Owns the video streaming interface and restores its kernel driver on exit.
 struct StreamHandle {
     handle: DeviceHandle<Context>,
-    num_interfaces: u8,
+    configuration: u8,
+    interfaces: Vec<u8>,
     vs_interface: u8,
-    detached_interfaces: Vec<u8>,
+    bulk_endpoint: u8,
+    recovery: UsbRecovery,
+    restore_interfaces: Vec<u8>,
+    claimed: bool,
+    committed: bool,
 }
 
 impl StreamHandle {
-    fn open(info: &VideoStreamInfo, reset_config_first: bool) -> Result<Self, ElgatoError> {
+    fn open(info: &VideoStreamInfo, recovery: UsbRecovery) -> Result<Self, ElgatoError> {
         let handle = info.device.open()?;
-        let mut detached_interfaces = Vec::new();
-
-        if reset_config_first {
-            for idx in 0..info.num_interfaces {
-                if matches!(handle.kernel_driver_active(idx), Ok(true)) {
-                    handle.detach_kernel_driver(idx)?;
-                    detached_interfaces.push(idx);
-                }
-            }
-            if let Err(err) = handle.set_active_configuration(1) {
-                for &idx in &detached_interfaces {
-                    let _ = handle.attach_kernel_driver(idx);
-                }
-                return Err(err.into());
-            }
-        } else if matches!(handle.kernel_driver_active(info.vs_interface), Ok(true)) {
+        let detached = matches!(handle.kernel_driver_active(info.vs_interface), Ok(true));
+        if detached {
             handle.detach_kernel_driver(info.vs_interface)?;
-            detached_interfaces.push(info.vs_interface);
         }
 
         if let Err(err) = handle.claim_interface(info.vs_interface) {
-            for &idx in &detached_interfaces {
-                let _ = handle.attach_kernel_driver(idx);
+            if detached {
+                let _ = handle.attach_kernel_driver(info.vs_interface);
             }
             if err == rusb::Error::Busy {
                 return Err(ElgatoError::UvcTransfer(
@@ -751,29 +756,53 @@ impl StreamHandle {
 
         Ok(Self {
             handle,
-            num_interfaces: info.num_interfaces,
+            configuration: info.configuration,
+            interfaces: info.interfaces.clone(),
             vs_interface: info.vs_interface,
-            detached_interfaces,
+            bulk_endpoint: info.bulk_endpoint,
+            recovery,
+            restore_interfaces: if detached { vec![info.vs_interface] } else { Vec::new() },
+            claimed: true,
+            committed: false,
         })
     }
 
-    fn reset_config_and_reclaim(&mut self) -> Result<(), ElgatoError> {
-        let _ = self.handle.release_interface(self.vs_interface);
-        for idx in 0..self.num_interfaces {
-            if !self.detached_interfaces.contains(&idx)
-                && matches!(self.handle.kernel_driver_active(idx), Ok(true))
+    fn reset_configuration(&mut self, reclaim: bool) -> Result<(), rusb::Error> {
+        self.handle.release_interface(self.vs_interface)?;
+        self.claimed = false;
+        self.committed = false;
+        let mut detached = Vec::new();
+        let result = (|| {
+            for &interface in &self.interfaces {
+                if interface != self.vs_interface
+                    && matches!(self.handle.kernel_driver_active(interface), Ok(true))
+                {
+                    self.handle.detach_kernel_driver(interface)?;
+                    detached.push(interface);
+                }
+            }
+            self.handle.set_active_configuration(self.configuration)?;
+            if reclaim {
+                self.handle.claim_interface(self.vs_interface)?;
+                self.claimed = true;
+            }
+            Ok(())
+        })();
+        // Audio and other interfaces can resume during the recovered video stream.
+        for interface in detached {
+            if self.handle.attach_kernel_driver(interface).is_err()
+                && !self.restore_interfaces.contains(&interface)
             {
-                self.handle.detach_kernel_driver(idx)?;
-                self.detached_interfaces.push(idx);
+                // A video control driver may need the streaming interface to
+                // become free before it can bind again.
+                self.restore_interfaces.push(interface);
             }
         }
-        self.handle.set_active_configuration(1)?;
-        self.handle.claim_interface(self.vs_interface)?;
-        Ok(())
+        result
     }
 
     fn negotiate_vs(
-        &self,
+        &mut self,
         mode: &UvcVideoMode,
         interval_100ns: u32,
     ) -> Result<(u32, u32), ElgatoError> {
@@ -829,6 +858,7 @@ impl StreamHandle {
                 USB_TIMEOUT,
             )
             .map_err(|e| ElgatoError::UvcTransfer(format!("VS_COMMIT SET_CUR failed: {e}")))?;
+        self.committed = true;
 
         let accepted_interval = u32::from_le_bytes([ctrl[4], ctrl[5], ctrl[6], ctrl[7]]);
         if accepted_interval == 0 {
@@ -849,20 +879,23 @@ impl StreamHandle {
 
 impl Drop for StreamHandle {
     fn drop(&mut self) {
-        let _ = self.handle.release_interface(self.vs_interface);
-        // Detach remaining interfaces briefly so SET_CONFIGURATION(1) can
-        // reset the bulk endpoint cleanly before kernel drivers reattach.
-        for idx in 0..self.num_interfaces {
-            if !self.detached_interfaces.contains(&idx)
-                && matches!(self.handle.kernel_driver_active(idx), Ok(true))
-                && self.handle.detach_kernel_driver(idx).is_ok()
-            {
-                self.detached_interfaces.push(idx);
+        if self.committed {
+            match self.recovery {
+                UsbRecovery::VideoEndpoint => {
+                    // Like uvcvideo, notify bulk UVC devices of a stream stop
+                    // using only the video endpoint after all transfers have drained.
+                    let _ = self.handle.clear_halt(self.bulk_endpoint);
+                }
+                UsbRecovery::DeviceConfiguration => {
+                    let _ = self.reset_configuration(false);
+                }
             }
         }
-        let _ = self.handle.set_active_configuration(1);
-        for &idx in &self.detached_interfaces {
-            let _ = self.handle.attach_kernel_driver(idx);
+        if self.claimed {
+            let _ = self.handle.release_interface(self.vs_interface);
+        }
+        for &interface in &self.restore_interfaces {
+            let _ = self.handle.attach_kernel_driver(interface);
         }
     }
 }
@@ -887,7 +920,13 @@ struct TransferContext {
 
 extern "system" fn bulk_callback(xfer: *mut ffi::libusb_transfer) {
     unsafe {
-        let ctx = &mut *((*xfer).user_data as *mut TransferContext);
+        // The private libusb context runs callbacks only on the capture thread.
+        let context = &*(*xfer).user_data.cast::<RefCell<TransferContext>>();
+        let mut ctx = context.borrow_mut();
+        if ctx.stop {
+            ctx.active = ctx.active.saturating_sub(1);
+            return;
+        }
         let status = (*xfer).status;
         if status == ffi::constants::LIBUSB_TRANSFER_COMPLETED {
             let actual = (*xfer).actual_length.max(0) as usize;
@@ -930,22 +969,28 @@ extern "system" fn bulk_callback(xfer: *mut ffi::libusb_transfer) {
     }
 }
 
-struct AsyncTransferPool {
+struct AsyncTransferPool<'a> {
+    handle: &'a DeviceHandle<Context>,
+    context: &'a RefCell<TransferContext>,
     transfers: Vec<*mut ffi::libusb_transfer>,
     buffers: Vec<Vec<u8>>,
 }
 
-impl AsyncTransferPool {
+impl<'a> AsyncTransferPool<'a> {
     fn new(
-        handle: &DeviceHandle<Context>,
+        handle: &'a DeviceHandle<Context>,
         endpoint: u8,
         urb_count: usize,
         urb_size: usize,
-        ctx: &mut TransferContext,
+        context: &'a RefCell<TransferContext>,
     ) -> Result<Self, ElgatoError> {
-        let mut transfers = Vec::with_capacity(urb_count);
-        let mut buffers = Vec::with_capacity(urb_count);
-        let ctx_ptr = ctx as *mut TransferContext as *mut c_void;
+        let mut pool = Self {
+            handle,
+            context,
+            transfers: Vec::with_capacity(urb_count),
+            buffers: Vec::with_capacity(urb_count),
+        };
+        let ctx_ptr = std::ptr::from_ref(context).cast_mut().cast::<c_void>();
 
         for _ in 0..urb_count {
             let mut buf = vec![0u8; urb_size];
@@ -967,55 +1012,55 @@ impl AsyncTransferPool {
                     BULK_URB_TIMEOUT_MS,
                 );
             }
-            transfers.push(xfer);
-            buffers.push(buf);
+            pool.transfers.push(xfer);
+            pool.buffers.push(buf);
         }
 
-        for &xfer in &transfers {
+        for &xfer in &pool.transfers {
             let rc = unsafe { ffi::libusb_submit_transfer(xfer) };
             if rc != 0 {
-                ctx.stop = true;
-                for &submitted in &transfers {
-                    unsafe {
-                        ffi::libusb_cancel_transfer(submitted);
-                    }
-                }
-                let deadline = Instant::now() + Duration::from_millis(500);
-                while ctx.active > 0 && Instant::now() < deadline {
-                    let _ = handle.context().handle_events(Some(Duration::from_millis(20)));
-                }
-                for x in transfers {
-                    unsafe {
-                        ffi::libusb_free_transfer(x);
-                    }
-                }
                 return Err(ElgatoError::UvcTransfer(format!(
                     "libusb_submit_transfer failed: {rc}"
                 )));
             }
-            ctx.active += 1;
+            context.borrow_mut().active += 1;
         }
 
-        Ok(Self { transfers, buffers })
+        Ok(pool)
     }
 
-    fn cancel_and_drain(&mut self, usb_ctx: &Context, ctx: &mut TransferContext) {
-        ctx.stop = true;
+    fn cancel_and_drain(&self) {
+        let context = self.context;
+        if context.borrow().active == 0 {
+            return;
+        }
+        context.borrow_mut().stop = true;
         for &xfer in &self.transfers {
-            let rc = unsafe { ffi::libusb_cancel_transfer(xfer) };
-            if rc == ffi::constants::LIBUSB_ERROR_NOT_FOUND {
-                // Already completed or not submitted; callback won't run again
+            unsafe {
+                ffi::libusb_cancel_transfer(xfer);
             }
         }
-        let deadline = Instant::now() + Duration::from_millis(500);
-        while ctx.active > 0 && Instant::now() < deadline {
-            let _ = usb_ctx.handle_events(Some(Duration::from_millis(10)));
+        let started = Instant::now();
+        let poll_interval = Duration::from_millis(10);
+        let mut warned = false;
+        // libusb still owns the transfers, buffers and callback data until
+        // every submitted transfer has delivered its completion callback.
+        while context.borrow().active > 0 {
+            if self.handle.context().handle_events(Some(poll_interval)).is_err() {
+                thread::sleep(poll_interval);
+            }
+            let active = context.borrow().active;
+            if !warned && active > 0 && started.elapsed() >= Duration::from_millis(500) {
+                eprintln!("Waiting for {active} USB transfers to finish cancelling...");
+                warned = true;
+            }
         }
     }
 }
 
-impl Drop for AsyncTransferPool {
+impl Drop for AsyncTransferPool<'_> {
     fn drop(&mut self) {
+        self.cancel_and_drain();
         for xfer in self.transfers.drain(..) {
             unsafe {
                 ffi::libusb_free_transfer(xfer);
@@ -1078,7 +1123,8 @@ pub(crate) fn run_capture_with_preview(
     let info = find_4kx_video_stream(&usb_ctx)?;
     let (mode, interval) = select_mode(&info.modes, opts.format, opts.width, opts.height, opts.fps)?;
 
-    let mut stream_handle = StreamHandle::open(&info, false)?;
+    let recovery = usb_recovery(Path::new("/sys"));
+    let mut stream_handle = StreamHandle::open(&info, recovery)?;
     let (negotiated_frame_bytes, payload_bytes) =
         stream_handle.negotiate_vs(mode, interval)?;
 
@@ -1242,7 +1288,7 @@ pub(crate) fn run_capture_with_preview(
         }
     });
 
-    let mut transfer_ctx = TransferContext {
+    let transfer_ctx = RefCell::new(TransferContext {
         tx: tx.clone(),
         free_rx,
         raw_bytes: 0,
@@ -1253,7 +1299,7 @@ pub(crate) fn run_capture_with_preview(
         first_data_at: None,
         active: 0,
         stop: false,
-    };
+    });
 
     let mut started = Instant::now();
     let mut pool = AsyncTransferPool::new(
@@ -1261,7 +1307,7 @@ pub(crate) fn run_capture_with_preview(
         info.bulk_endpoint,
         opts.urb_count,
         opts.urb_size,
-        &mut transfer_ctx,
+        &transfer_ctx,
     )?;
 
     let mut retried_config = false;
@@ -1276,7 +1322,7 @@ pub(crate) fn run_capture_with_preview(
     loop {
         if platform::stop_requested()
             || worker_stop.load(Ordering::Relaxed)
-            || transfer_ctx.active == 0
+            || transfer_ctx.borrow().active == 0
         {
             break;
         }
@@ -1286,23 +1332,28 @@ pub(crate) fn run_capture_with_preview(
             break;
         }
 
-        // If the bulk endpoint came in wedged or stalled right after initial
-        // mode negotiation, reset USB config once and re-negotiate.
-        if !retried_config
+        // Native hardware can need a configuration reset to recover the encoder.
+        // A virtual USB controller retries by reopening the stream in the bridge.
+        if recovery == UsbRecovery::DeviceConfiguration
+            && !retried_config
             && started.elapsed() >= Duration::from_millis(1600)
             && emitted_shared.load(Ordering::Relaxed) == 0
-            && transfer_ctx.raw_bytes <= (opts.urb_size as u64) * 8
+            && transfer_ctx.borrow().raw_bytes <= (opts.urb_size as u64) * 8
         {
             retried_config = true;
             eprintln!("  No frames within 1.6s; resetting USB configuration and re-negotiating...");
-            pool.cancel_and_drain(&usb_ctx, &mut transfer_ctx);
             drop(pool);
             let _ = tx.send(PacketMsg::Flush);
-            stream_handle.reset_config_and_reclaim()?;
-            stream_handle.negotiate_vs(mode, interval)?;
-            transfer_ctx.raw_bytes = 0;
-            transfer_ctx.first_data_at = None;
-            transfer_ctx.stop = false;
+            stream_handle.reset_configuration(true)?;
+            if stream_handle.negotiate_vs(mode, interval)? != (negotiated_frame_bytes, payload_bytes) {
+                return Err("USB recovery changed the video payload. Reopen the capture stream.".into());
+            }
+            {
+                let mut ctx = transfer_ctx.borrow_mut();
+                ctx.raw_bytes = 0;
+                ctx.first_data_at = None;
+                ctx.stop = false;
+            }
             started = Instant::now();
             last_report = Instant::now();
             last_frames = 0;
@@ -1313,7 +1364,7 @@ pub(crate) fn run_capture_with_preview(
                 info.bulk_endpoint,
                 opts.urb_count,
                 opts.urb_size,
-                &mut transfer_ctx,
+                &transfer_ctx,
             )?;
             continue;
         }
@@ -1331,6 +1382,7 @@ pub(crate) fn run_capture_with_preview(
 
         let report_dt = last_report.elapsed().as_secs_f64();
         if report_dt >= 1.0 {
+            let ctx = transfer_ctx.borrow();
             let fps = emitted.saturating_sub(last_frames) as f64 / report_dt;
             let dropped = dropped_shared.load(Ordering::Relaxed);
             let uvc_errors = uvc_err_shared.load(Ordering::Relaxed);
@@ -1342,12 +1394,12 @@ pub(crate) fn run_capture_with_preview(
                     output_frames: written,
                     dropped,
                     uvc_errors,
-                    usb_errors: transfer_ctx.usb_errors,
+                    usb_errors: ctx.usb_errors,
                 });
                 last_written = written;
             }
             if !opts.quiet {
-                let cur_bytes = transfer_ctx.raw_bytes;
+                let cur_bytes = ctx.raw_bytes;
                 let mibs = ((cur_bytes - last_bytes) as f64 / (1024.0 * 1024.0)) / report_dt;
                 eprintln!(
                     "  {:.1} fps | {:.1} MiB/s | emitted={} dropped={} uvc_err={} usb_err={}",
@@ -1356,7 +1408,7 @@ pub(crate) fn run_capture_with_preview(
                     emitted,
                     dropped,
                     uvc_errors,
-                    transfer_ctx.usb_errors,
+                    ctx.usb_errors,
                 );
                 last_bytes = cur_bytes;
             }
@@ -1365,8 +1417,8 @@ pub(crate) fn run_capture_with_preview(
         }
     }
 
-    pool.cancel_and_drain(&usb_ctx, &mut transfer_ctx);
     drop(pool);
+    let transfer_ctx = transfer_ctx.into_inner();
     drop(transfer_ctx.tx);
     drop(tx);
     let stats = worker.join().map_err(|_| "capture worker panicked")?;
@@ -1420,6 +1472,57 @@ pub(crate) fn run_capture_with_preview(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detected_vm_uses_video_endpoint_recovery() {
+        let sys_root = std::env::temp_dir().join(format!(
+            "opencapture-usb-policy-{}",
+            std::process::id()
+        ));
+        let dmi = sys_root.join("class/dmi/id");
+        std::fs::create_dir_all(&dmi).unwrap();
+        let vendor = dmi.join("sys_vendor");
+        std::fs::write(&vendor, "VMware, Inc.\n").unwrap();
+        let virtual_recovery = usb_recovery(&sys_root);
+        std::fs::write(&vendor, "ASUSTeK COMPUTER INC.\n").unwrap();
+        let native_recovery = usb_recovery(&sys_root);
+        std::fs::remove_dir_all(sys_root).unwrap();
+        assert_eq!(virtual_recovery, UsbRecovery::VideoEndpoint);
+        assert_eq!(native_recovery, UsbRecovery::DeviceConfiguration);
+    }
+
+    #[test]
+    fn completed_transfer_is_retired_without_sending_video_during_shutdown() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let (_free_tx, free_rx) = mpsc::sync_channel(1);
+        let context = RefCell::new(TransferContext {
+            tx,
+            free_rx,
+            raw_bytes: 0,
+            usb_errors: 0,
+            timeouts: 0,
+            queue_full: 0,
+            queue_wait: Duration::ZERO,
+            first_data_at: None,
+            active: 1,
+            stop: true,
+        });
+        let mut payload = [0u8; 16];
+        unsafe {
+            // Exercise a racing completion without submitting it to a USB device.
+            let transfer = ffi::libusb_alloc_transfer(0);
+            assert!(!transfer.is_null());
+            (*transfer).user_data = std::ptr::from_ref(&context).cast_mut().cast();
+            (*transfer).buffer = payload.as_mut_ptr();
+            (*transfer).actual_length = payload.len() as c_int;
+            (*transfer).status = ffi::constants::LIBUSB_TRANSFER_COMPLETED;
+            bulk_callback(transfer);
+            ffi::libusb_free_transfer(transfer);
+        }
+        assert_eq!(context.borrow().active, 0);
+        assert_eq!(context.borrow().raw_bytes, 0);
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    }
 
     fn nv12_mode_bytes(w: u16, h: u16, idx: u8) -> Vec<u8> {
         let fsz = (w as u32) * (h as u32) * 3 / 2;

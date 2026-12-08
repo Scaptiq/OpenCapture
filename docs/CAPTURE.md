@@ -73,7 +73,13 @@ the manufacturer's input/capture matrix.
 
 The 4K X (`0fd9:009b`) streams over a USB 3.2 Bulk IN endpoint (`0x82`) and reports `dwMaxPayloadTransferSize = 16384`. Linux's `uvcvideo` driver allocates only 5 URB buffers of 16 KiB (`80 KiB` in flight), which chokes high-bandwidth modes (`1440p60 NV12`, `4K30/4K60 NV12`, `4K30 P010`) whenever host/controller or VM latency rises, overflowing the card's FIFO (`ERR` bit `0x40`) and wedging the endpoint.
 
-`elgato4k-linux --capture` streams directly from `EP 0x82` with large async Bulk URBs (default `16 x 256 KiB` = `4 MiB` in flight), strips 12-byte UVC headers, drops error-flagged/incomplete startup frames, and resets the USB configuration cleanly on exit without triggering a bus reset.
+`elgato4k-linux --capture` streams directly from `EP 0x82` with large async
+Bulk URBs (default `16 x 256 KiB` = `4 MiB` in flight), strips 12-byte UVC
+headers, and drops error-flagged or incomplete startup frames. In detected VMs,
+capture stops at the video endpoint and the bridge can reopen the stream.
+Native capture uses the card's USB configuration reset for encoder recovery
+and to release an established stream. Both paths wait for pending USB
+transfers to finish before releasing the streaming interface.
 
 ### Plug-and-Play installation (`systemd` + `udev` + `v4l2loopback`)
 
