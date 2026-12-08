@@ -36,15 +36,15 @@ fi
 check_fast_link() {
     local node vendor product speed='' cards=0
     for node in /sys/bus/usb/devices/*; do
-        vendor=$(<"$node/idVendor") 2>/dev/null || continue
+        { IFS= read -r vendor < "$node/idVendor"; } 2>/dev/null || continue
         [[ $vendor == 0fd9 ]] || continue
-        product=$(<"$node/idProduct") 2>/dev/null || continue
+        { IFS= read -r product < "$node/idProduct"; } 2>/dev/null || continue
         case $product in
             009b|009c|009d) ;;
             *) continue ;;
         esac
         ((++cards))
-        speed=$(<"$node/speed") 2>/dev/null || speed=''
+        { IFS= read -r speed < "$node/speed"; } 2>/dev/null || speed=''
     done
     if ((cards == 1)) && [[ $speed =~ ^[0-9]{1,6}$ ]] && ((10#$speed > 0 && 10#$speed < 10000)); then
         printf 'This preset needs a 10 Gbps USB link. The 4K X is connected at %d Mbps.\n' "$((10#$speed))" >&2
