@@ -4,7 +4,7 @@
 <h1 align="center">OpenCapture</h1>
 <p align="center"><strong>HDMI capture for Linux</strong></p>
 <p align="center">
-  <a href="https://github.com/Scaptiq/OpenCapture/actions/workflows/release.yml">Download a build</a> ·
+  <a href="https://github.com/Scaptiq/OpenCapture/releases">Download OpenCapture</a> ·
   <a href="#install-on-arch-or-cachyos">Install</a> ·
   <a href="#use-with-obs">Use with OBS</a> ·
   <a href="#capture-in-hdr10">HDR10</a>
@@ -36,17 +36,15 @@ recording keeps the source timestamps and can have a variable frame rate.
 One OpenCapture package installs the desktop app, device controls, diagnostics,
 the boot-time OBS bridge, and the HDR loopback driver.
 
-1. Open a successful **Release** workflow run and download
-   **opencapture-arch** from its artifacts. Extract the
-   `opencapture-<version>-<release>-x86_64.pkg.tar.zst` file.
-   [GitHub builds](https://github.com/Scaptiq/OpenCapture/actions/workflows/release.yml)
+1. Open the current preview and download the `opencapture-<version>-<release>-x86_64.pkg.tar.zst`
+   file under **Assets**. [OpenCapture releases](https://github.com/Scaptiq/OpenCapture/releases)
 2. Open **Octopi** and install the kernel headers that match your running
    kernel. On CachyOS, you can get Octopi from Shelly.
 3. If Octopi lists a separately installed **opencapture-v4l2loopback-dkms**
    or **v4l2loopback-dkms**, select it for removal. If an older OpenCapture
    installation depends on that package, select **opencapture** as well.
    Right-click the selection, choose **Remove**, then **Apply** and **Yes**.
-4. Choose **File &rarr; Install local package…**, select the extracted
+4. Choose **File &rarr; Install local package…**, select the downloaded
    OpenCapture file, and choose **Yes**.
 5. Restart Linux to load the driver built by DKMS, then open **OpenCapture**
    from the application menu.
@@ -113,6 +111,7 @@ following Windows host crashes in its USB driver.
 - [Capture engine, formats, and troubleshooting](docs/CAPTURE.md)
 - [Command-line reference and upstream acknowledgments](docs/CLI.md)
 - [Arch package recipe](packaging/arch/PKGBUILD)
+- [Development builds](https://github.com/Scaptiq/OpenCapture/actions/workflows/release.yml)
 
 OpenCapture builds on [13bm/elgato4k-linux](https://github.com/13bm/elgato4k-linux)
 and retains its Git history and [GPL-3.0-or-later license](LICENSE).
