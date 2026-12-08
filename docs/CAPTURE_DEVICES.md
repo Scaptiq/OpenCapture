@@ -1,9 +1,9 @@
 # Capture devices
 
-OpenCapture currently ships a dedicated desktop capture and OBS bridge path for
-the Elgato Game Capture 4K X. It also includes CLI device controls for the 4K S.
-General capture from Linux V4L2 devices is planned. Reports on capture cards from
-any manufacturer can help identify the modes and behavior to support first.
+OpenCapture offers a standard Linux V4L2 input path and a dedicated capture and
+OBS bridge for the Elgato Game Capture 4K X. It also includes CLI device controls
+for the 4K S. Reports on capture cards from any manufacturer help confirm which
+models and modes work in practice.
 [Report a capture device](https://github.com/Scaptiq/OpenCapture/issues/new?template=capture-device.yml)
 
 ## Evidence for a capture mode
@@ -41,14 +41,13 @@ MediaInfo or FFprobe can report the codec, bit depth, color primaries and
 transfer characteristic. Share only relevant excerpts. Redact serial numbers,
 hostnames and private paths.
 
-## How wider device support should work
+## Standard Linux capture and device controls
 
-The planned shared Linux path discovers V4L2 capture nodes, lets the user select
-their card, and offers the modes it advertises. Standard USB Video Class (UVC)
-devices use the same path as other devices exposed through V4L2. The desktop
-can then share preview, recording and diagnostics code across manufacturers.
-The user should be able to select the matching Linux audio input if the
-video/audio pairing is ambiguous.
+The shared Linux path discovers V4L2 capture nodes and lets you select a card.
+Standard USB Video Class (UVC) devices use the same path as other devices
+exposed through V4L2. The desktop uses the negotiated mode for preview and
+recording, and **Diagnostics** shows the active input. Manual audio selection
+is available if the video/audio pairing is ambiguous.
 
 Device-specific features such as EDID, firmware controls or a dedicated USB
 transport belong in a separate adapter. An adapter should be selected using

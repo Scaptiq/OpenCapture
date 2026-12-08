@@ -12,9 +12,9 @@
 </p>
 
 OpenCapture is an open-source capture studio for Linux. Preview HDMI, monitor
-stereo audio, and record SDR or HDR10 from one desktop app. The 4K X is the first
-supported capture card. Its system bridge starts at boot so OBS can receive
-video with OpenCapture closed.
+stereo audio, and record SDR or HDR10 from one desktop app. Choose a standard
+Linux V4L2 capture device or use the dedicated Elgato 4K X bridge. The 4K X
+system bridge starts at boot so OBS can receive video with OpenCapture closed.
 
 ## What you can do
 
@@ -67,6 +67,22 @@ including when a recording begins before the HDMI audio source appears. After au
 it waits for the same source if the connection drops. Clear **Record HDMI audio**
 in **Recording settings** to save video only. For setup or device changes that
 need administrator access, the desktop presents an authentication dialog.
+
+## Choose a capture input
+
+Select your card under **Capture input**. Standard Linux Video4Linux (V4L2)
+devices use their negotiated mode. OpenCapture remembers the selected device
+when it reconnects to the same port.
+
+For these devices, use **Audio input** to choose the card's Linux audio source.
+**Automatic (same device)** uses an audio source only when it can match one
+unambiguous source on the same USB device. Choose the appropriate source
+manually if your card exposes more than one or uses a separate audio device.
+
+Select **Elgato 4K X bridge** to use the 4K X capture presets and hardware
+controls. Standard V4L2 devices can also be opened directly in OBS. A device
+that permits one application at a time may need to be closed in OpenCapture
+before OBS can open it.
 
 ## Use with OBS
 
@@ -139,8 +155,8 @@ For the capture card's own HDR-to-SDR conversion, use an SDR preset and set
 ## Supported hardware and testing
 
 See [capture devices](docs/CAPTURE_DEVICES.md) for documented hardware and
-verification criteria. The desktop and OBS bridge currently use the 4K X
-backend. The bridge CLI also includes device controls for the 4K S.
+verification criteria. The dedicated OBS bridge targets the 4K X, and the
+bridge CLI includes device controls for the 4K S.
 
 CachyOS testing has covered graphical installation, SDR and HDR10 recording
 with test signals, HDMI audio recovery with a test source, and independent
@@ -151,9 +167,8 @@ following Windows host crashes in its USB driver.
 
 ## Contribute device support
 
-OpenCapture is building a standard Linux V4L2/UVC input path for cards across
-manufacturers. Share your card's model, what Linux can open, and the modes you
-tested. Reports from OBS or other Linux capture apps are welcome.
+Share your card's model, whether it appears under **Capture input**, and the
+modes you tested. Reports from OBS or other Linux capture apps are welcome.
 
 - [Report a capture device](https://github.com/Scaptiq/OpenCapture/issues/new?template=capture-device.yml)
 - [Contribution guide](CONTRIBUTING.md)

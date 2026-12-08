@@ -1,14 +1,14 @@
 # Build from a full OpenCapture checkout.
 pkgname=opencapture
 pkgver=0.1.0
-pkgrel=44
-pkgdesc='Desktop HDMI capture and independent OBS bridge for the Elgato 4K X'
+pkgrel=45
+pkgdesc='Linux capture studio for V4L2 inputs with an independent Elgato 4K X OBS bridge'
 arch=('x86_64')
 url='https://github.com/Scaptiq/OpenCapture'
 license=('GPL-3.0-or-later' 'GPL-2.0-or-later')
 depends=('gtk4>=4.20' 'python' 'python-gobject' 'libusb' 'gst-plugin-gtk4' 'gst-plugins-base'
          'gst-plugins-good' 'gst-plugins-bad' 'gst-plugins-ugly' 'gst-libav' 'gst-plugin-va' 'ffmpeg'
-         'dkms' 'libpulse' 'polkit')
+         'dkms' 'libgudev' 'libpulse' 'polkit')
 makedepends=('cargo' 'gst-plugins-base-libs' 'obs-studio>=33' 'simde')
 optdepends=('linux-cachyos-headers: DKMS headers for the standard CachyOS kernel'
             'linux-headers: DKMS headers for the standard Arch Linux kernel'
@@ -54,7 +54,7 @@ package() {
     ln -s opencapture-bridge "$pkgdir/usr/bin/elgato4k-linux"
     install -Dm755 "$project/desktop/opencapture" "$pkgdir/usr/bin/opencapture"
     local module
-    for module in opencapture.py workspace.py recordings.py snapshot.py hdr.py hdr_obs.py vmnet_ingress.py; do
+    for module in opencapture.py workspace.py capture_devices.py recordings.py snapshot.py hdr.py hdr_obs.py vmnet_ingress.py; do
         install -Dm644 "$project/desktop/$module" "$pkgdir/usr/lib/opencapture/$module"
     done
     install -Dm755 "$project/desktop/opencapture-control" "$pkgdir/usr/lib/opencapture/opencapture-control"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""OpenCapture desktop client for the independent 4K X bridge."""
+"""OpenCapture desktop preview and recording workspace."""
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,6 +16,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Gst", "1.0")
 from gi.repository import Gio, GLib, Gst, Gtk, Pango
 
+from capture_devices import BRIDGE_INPUT, CaptureDevices, audio_inputs
 from hdr import (
     configure_va_encoder, encoder_options, hardware_video_format, has_hdr_metadata, hdr_colorimetry, is_hdr10,
     recording_hardware_encoders,
@@ -109,6 +110,7 @@ DEVICE_SETTINGS = (
 VIDEO_PIPELINE = (
     "v4l2src name=input io-mode=mmap ! queue ! decodebin"
 )
+BRIDGE_INPUT_LABEL = "Elgato 4K X bridge"
 HDMI_STEREO = "audio/x-raw,rate=48000,channels=2,channel-mask=(bitmask)0x3"
 HDMI_AUDIO_FORMAT = HDMI_STEREO + ",format=S16LE,layout=interleaved"
 AUDIO_CHAIN = (
@@ -445,6 +447,12 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.encoder = "auto"
         self.include_hdmi_audio = True
         self.preview_rate = PREVIEW_RATES[0]
+        self.capture_input_key = BRIDGE_INPUT
+        self.capture_input_name = BRIDGE_INPUT_LABEL
+        self.audio_input_overrides = {}
+        self.video_devices = {}
+        self.audio_devices = ()
+        self.capture_choice_keys = self.audio_choice_keys = ()
         self.load_preferences()
 
         css = Gtk.CssProvider()
@@ -453,6 +461,11 @@ class CaptureWindow(Gtk.ApplicationWindow):
             self.get_display(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
         )
         build_workspace(self)
+        self.capture_input_handler = self.capture_input.connect("notify::selected", self.change_capture_input)
+        self.audio_input_handler = self.audio_input.connect("notify::selected", self.change_audio_input)
+        self.capture_devices = CaptureDevices(self.refresh_capture_inputs)
+        self.refresh_capture_inputs()
+        self.sync_audio_inputs()
         self.sync_preferences()
         self.connect("notify::fullscreened", self.sync_panel)
         for action_name, shortcut, callback in (
@@ -482,6 +495,106 @@ class CaptureWindow(Gtk.ApplicationWindow):
     def show_library(self, _button):
         show_recordings(self, self.folder)
 
+    def using_bridge(self):
+        return self.capture_input_key == BRIDGE_INPUT
+
+    def selected_video_node(self):
+        if self.using_bridge():
+            return bridge_device()
+        selected = self.video_devices.get(self.capture_input_key)
+        return selected.node if selected else None
+
+    @staticmethod
+    def select_input_row(dropdown, handler, choices, selected):
+        keys, labels = zip(*choices)
+        model = dropdown.get_model()
+        existing = tuple(model.get_string(index) for index in range(model.get_n_items()))
+        dropdown.handler_block(handler)
+        try:
+            if existing != labels:
+                dropdown.set_model(Gtk.StringList.new(labels))
+            dropdown.set_selected(keys.index(selected))
+        finally:
+            dropdown.handler_unblock(handler)
+        return keys
+
+    def refresh_capture_inputs(self):
+        if self.closed:
+            return
+        self.video_devices = {device.key: device for device in self.capture_devices.video_inputs()}
+        selected = self.video_devices.get(self.capture_input_key)
+        if selected:
+            self.capture_input_name = selected.label
+        choices = [(BRIDGE_INPUT, BRIDGE_INPUT_LABEL)]
+        choices.extend((key, device.label) for key, device in self.video_devices.items())
+        if not self.using_bridge() and selected is None:
+            choices.append((self.capture_input_key, f"{self.capture_input_name} (disconnected)"))
+        self.capture_choice_keys = self.select_input_row(
+            self.capture_input, self.capture_input_handler, choices, self.capture_input_key,
+        )
+        self.device_settings.set_visible(self.using_bridge())
+
+    def sync_audio_inputs(self):
+        self.audio_input_control.set_visible(not self.using_bridge())
+        chosen = self.audio_input_overrides.get(self.capture_input_key, "")
+        choices = [("", "Automatic (same device)")]
+        choices.extend((device.name, device.label) for device in self.audio_devices)
+        if chosen and all(name != chosen for name, _label in choices):
+            choices.append((chosen, "Selected audio input (disconnected)"))
+        self.audio_choice_keys = self.select_input_row(
+            self.audio_input, self.audio_input_handler, choices, chosen,
+        )
+
+    def sync_input_sensitivity(self):
+        self.capture_input.set_sensitive(not self.recording and not self.control_pending)
+        self.audio_input.set_sensitive(not self.recording)
+
+    def change_capture_input(self, dropdown, _property):
+        index = dropdown.get_selected()
+        if index >= len(self.capture_choice_keys):
+            return
+        key = self.capture_choice_keys[index]
+        if key == self.capture_input_key:
+            return
+        if self.recording or self.control_pending:
+            self.refresh_capture_inputs()
+            return
+        self.stop_preview()
+        with self.snapshot_lock:
+            pending_snapshot = self.snapshot_target
+            self.snapshot_target = None
+        if pending_snapshot:
+            self.snapshot_finished(pending_snapshot, "The capture input changed.")
+        self.capture_input_key = key
+        self.capture_input_name = BRIDGE_INPUT_LABEL
+        self.audio_devices = ()
+        self._preview_error = None
+        self.retry_after = self.tonemapped_retry_after = self.audio_check_after = 0.0
+        self.last_count = self.frame_count
+        self.record.set_sensitive(False)
+        self.snapshot.set_sensitive(False)
+        self.refresh_capture_inputs()
+        self.sync_audio_inputs()
+        self.save_preferences()
+
+    def change_audio_input(self, dropdown, _property):
+        index = dropdown.get_selected()
+        if self.using_bridge() or index >= len(self.audio_choice_keys):
+            return
+        if self.recording:
+            self.sync_audio_inputs()
+            return
+        name = self.audio_choice_keys[index]
+        if name == self.audio_input_overrides.get(self.capture_input_key, ""):
+            return
+        if name:
+            self.audio_input_overrides[self.capture_input_key] = name
+        else:
+            self.audio_input_overrides.pop(self.capture_input_key, None)
+        self.stop_audio_capture()
+        self.audio_check_after = 0.0
+        self.save_preferences()
+
     def load_preferences(self):
         try:
             data = json.loads(self.settings_path.read_text(encoding="utf-8"))
@@ -507,6 +620,17 @@ class CaptureWindow(Gtk.ApplicationWindow):
             preview_rate = data.get("preview_rate")
             if isinstance(preview_rate, int) and preview_rate in PREVIEW_RATES:
                 self.preview_rate = preview_rate
+            source = data.get("capture_input")
+            if isinstance(source, str) and source:
+                self.capture_input_key = source
+            label = data.get("capture_input_name")
+            if not self.using_bridge():
+                self.capture_input_name = label if isinstance(label, str) and label else "Capture device"
+            overrides = data.get("audio_inputs")
+            if isinstance(overrides, dict):
+                self.audio_input_overrides = {
+                    key: name for key, name in overrides.items() if isinstance(name, str) and name
+                }
         except (OSError, ValueError):
             pass
 
@@ -521,6 +645,9 @@ class CaptureWindow(Gtk.ApplicationWindow):
                 "include_hdmi_audio": self.include_hdmi_audio,
                 "monitor_volume": self.listen_level,
                 "preview_rate": self.preview_rate,
+                "capture_input": self.capture_input_key,
+                "capture_input_name": self.capture_input_name,
+                "audio_inputs": self.audio_input_overrides,
             }), encoding="utf-8")
             temporary.replace(path)
         except OSError as err:
@@ -629,19 +756,26 @@ class CaptureWindow(Gtk.ApplicationWindow):
 
     def diagnostics_summary(self):
         frame_rate = f"{self.received_fps:.1f} fps" if self.received_fps else "Waiting for frames"
+        bridge = self.using_bridge()
+        selected = self.video_devices.get(self.capture_input_key)
+        node = self.selected_video_node()
+        audio = self.audio or "Unavailable"
+        if self.audio and not bridge:
+            audio = next((device.label for device in self.audio_devices if device.name == self.audio), "Available")
         info = [
+            f"Capture input: {self.capture_input_name}",
+            f"Preview device: {node or 'Unavailable'}",
             f"Bridge service: {self.bridge_state.get('ActiveState', 'Unknown')}",
             f"Service substate: {self.bridge_state.get('SubState') or 'Unknown'}",
             f"Service result: {self.bridge_state.get('Result', 'Unknown')}",
             f"Bridge status: {self.bridge_state.get('StatusText') or 'Unavailable'}",
             f"Configured capture preset: {configured_capture_preset(self.bridge_state)}",
-            f"Preview device: {bridge_device() or 'Unavailable'}",
             f"Video mode: {self.mode or 'Waiting for frames'}",
             f"Decoded video rate: {frame_rate}",
             f"Preview frame rate limit: {self.preview_rate} fps",
             f"Dynamic range: {'HDR10 capture' if self.hdr_input else 'SDR capture'}"
             if self.mode else "Dynamic range: Waiting for frames",
-            f"HDMI audio: {self.audio or 'Unavailable'}",
+            f"HDMI audio: {audio}",
             f"Recording folder: {self.folder}",
             f"Recording encoder preference: {ENCODERS[self.encoder]}",
         ]
@@ -649,13 +783,23 @@ class CaptureWindow(Gtk.ApplicationWindow):
             info.append(f"Recording encoder: {self.record_backend}")
         if self.recording_fps is not None:
             info.append(f"Video sent to mux: {self.recording_fps:.1f} fps")
-        node = usb_card()
-        if node:
+        if self.preview:
+            caps = self.preview.get_by_name("input").get_static_pad("src").get_current_caps()
+            if caps and caps.is_fixed():
+                structure = caps.get_structure(0)
+                media = [structure.get_name()]
+                media.extend(structure.get_string(field) for field in ("format", "colorimetry")
+                             if structure.get_string(field))
+                info.append(f"Negotiated input: {' · '.join(media)}")
+        usb = usb_card() if bridge else None
+        if selected and selected.usb_parent:
+            usb = Path(selected.usb_parent)
+        if usb:
             try:
-                info.append(f"USB link: {(node / 'speed').read_text().strip()} Mbps")
+                info.append(f"USB link: {(usb / 'speed').read_text().strip()} Mbps")
             except OSError:
                 info.append("USB link: Speed unavailable")
-        else:
+        elif bridge:
             info.append("USB card: Not detected")
         if self._preview_error:
             info.append(f"Preview error: {self._preview_error}")
@@ -695,8 +839,9 @@ class CaptureWindow(Gtk.ApplicationWindow):
 
         summary = add_page("capture", "Capture")
         obs = add_page("obs", "OBS and driver")
-        modes = add_page("usb", "USB modes")
-        modes.add_css_class("monospace")
+        modes = add_page("usb", "USB modes") if self.using_bridge() else None
+        if modes is not None:
+            modes.add_css_class("monospace")
         buttons = Gtk.Box(spacing=8)
         refresh = Gtk.Button(label="Refresh", hexpand=True, halign=Gtk.Align.START)
         copy = Gtk.Button(label="Copy diagnostics")
@@ -739,9 +884,16 @@ class CaptureWindow(Gtk.ApplicationWindow):
             copy.set_label("Copy diagnostics")
             summary.set_text(self.diagnostics_summary())
             obs.set_text("Checking the OBS bridge and loopback driver…")
-            modes.set_text("Reading advertised USB modes…")
             kernel = os.uname().release
             reports = {}
+            commands = [
+                ("systemd", ["/usr/bin/systemctl", "show", BRIDGE_SERVICE, HDR_OBS_SERVICE,
+                             "--property=Id,LoadState,ActiveState,SubState,Result,UnitFileState"]),
+                ("module", ["/usr/bin/modinfo", "-k", kernel, "-F", "filename", "v4l2loopback"]),
+            ]
+            if modes is not None:
+                modes.set_text("Reading advertised USB modes…")
+                commands.append(("usb", ["/usr/bin/opencapture-bridge", "--capture-modes"]))
 
             def report(name, output, error):
                 reports[name] = output
@@ -749,20 +901,17 @@ class CaptureWindow(Gtk.ApplicationWindow):
                     modes.set_text(output or f"USB mode report unavailable. {error}".rstrip())
                 elif "systemd" in reports and "module" in reports:
                     obs.set_text(obs_diagnostics(kernel, reports["systemd"], reports["module"]))
-                if len(reports) == 3:
+                if len(reports) == len(commands):
                     refresh.set_sensitive(True)
                     copy.set_sensitive(True)
 
-            for name, command in (
-                ("systemd", ["/usr/bin/systemctl", "show", BRIDGE_SERVICE, HDR_OBS_SERVICE,
-                              "--property=Id,LoadState,ActiveState,SubState,Result,UnitFileState"]),
-                ("module", ["/usr/bin/modinfo", "-k", kernel, "-F", "filename", "v4l2loopback"]),
-                ("usb", ["/usr/bin/opencapture-bridge", "--capture-modes"]),
-            ):
+            for name, command in commands:
                 read_output(command, lambda output, error, name=name: report(name, output, error))
 
         def copy_diagnostics(button):
-            diagnostics = f"{summary.get_text()}\n\nOBS and driver\n{obs.get_text()}\n\nUSB modes\n{modes.get_text()}"
+            diagnostics = f"{summary.get_text()}\n\nOBS and driver\n{obs.get_text()}"
+            if modes is not None:
+                diagnostics += f"\n\nUSB modes\n{modes.get_text()}"
             dialog.get_clipboard().set(diagnostics)
             button.set_label("Copied")
 
@@ -882,6 +1031,12 @@ class CaptureWindow(Gtk.ApplicationWindow):
         process.communicate_utf8_async(None, None, finished)
 
     def waiting_for_video(self, device, readable):
+        if not self.using_bridge():
+            if not device:
+                return "Capture device disconnected", "Reconnect it or select another capture input."
+            if self._preview_error:
+                return "Could not open the capture input", "Close any app using this device and check Diagnostics."
+            return "Waiting for video", "Check that the HDMI source is sending a picture."
         if self.control_pending:
             return "Updating capture settings", "Wait for the bridge to reconnect."
         if self.bridge_state.get("LoadState") == "not-found":
@@ -921,6 +1076,8 @@ class CaptureWindow(Gtk.ApplicationWindow):
             self.device_preset_label.set_label(f"Configured capture preset\n{preset}")
 
     def show_device_settings(self, _button):
+        if not self.using_bridge():
+            return
         dialog = Gtk.Window(title="Device settings", modal=True, transient_for=self, destroy_with_parent=True)
         dialog.set_default_size(460, -1)
         content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
@@ -1151,34 +1308,54 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.audio_check_after = 0.0
 
     def refresh_audio(self, now):
+        bridge = self.using_bridge()
         if self.audio_capture:
             if now - max(self.audio_started, self.last_audio) > 3:
-                self.stop_audio_capture("No audio samples arrived from the 4K X.")
-            return
+                self.stop_audio_capture("No audio samples arrived from the capture input.")
+            if bridge:
+                return
         if not self.preview or self.audio_check_pending or now < self.audio_check_after:
             return
         preview = self.preview
+        key = self.capture_input_key
+        selected = self.video_devices.get(key)
+        override = self.audio_input_overrides.get(key)
         recording_device = self.record_audio_device
         self.audio_check_pending = True
         self.audio_check_after = now + (1 if self.record_audio else 3)
 
         def find_device():
+            choices = ()
             try:
-                device = hdmi_audio(recording_device) if recording_device else hdmi_audio()
+                if bridge:
+                    device = hdmi_audio(recording_device) if recording_device else hdmi_audio()
+                else:
+                    choices = audio_inputs()
+                    wanted = recording_device or override
+                    if wanted:
+                        device = next((source.name for source in choices if source.name == wanted), None)
+                    else:
+                        matches = [source.name for source in choices
+                                   if selected and selected.usb_parent and source.usb_parent == selected.usb_parent]
+                        device = matches[0] if len(matches) == 1 else None
             except (GLib.Error, RuntimeError) as err:
-                GLib.idle_add(complete, None, str(err))
+                GLib.idle_add(complete, None, choices, str(err))
             else:
-                GLib.idle_add(complete, device, None)
+                GLib.idle_add(complete, device, choices, None)
 
-        def complete(device, error):
+        def complete(device, choices, error):
             self.audio_check_pending = False
-            if self.closed or self.preview != preview:
+            if (self.closed or self.preview != preview or self.capture_input_key != key
+                    or self.audio_input_overrides.get(key) != override):
                 return GLib.SOURCE_REMOVE
+            if not bridge and not error and self.audio_devices != choices:
+                self.audio_devices = choices
+                self.sync_audio_inputs()
             if self.record_audio_device and device and device != self.record_audio_device:
                 return GLib.SOURCE_REMOVE
             if error:
                 self.audio_error = error
-            if device:
+            if device and not self.audio_capture:
                 try:
                     self.start_audio_capture(device)
                 except (GLib.Error, RuntimeError) as err:
@@ -1228,7 +1405,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.picture.set_paintable(None)
 
     def update_tonemapped_preview(self, now):
-        if not self.hdr_input or not HDR_PREVIEW_READY.is_file():
+        if not self.using_bridge() or not self.hdr_input or not HDR_PREVIEW_READY.is_file():
             self.stop_tonemapped_preview()
             return
         if self.tonemapped_preview or now < self.tonemapped_retry_after:
@@ -1260,12 +1437,13 @@ class CaptureWindow(Gtk.ApplicationWindow):
                 self.picture.set_paintable(self.preview.get_by_name("screen").get_property("paintable"))
 
     def tick(self):
-        device = bridge_device()
+        bridge = self.using_bridge()
+        device = self.selected_video_node()
         readable = preview_can_read(device)
         if not readable:
             self._preview_error = None
         now = time.monotonic()
-        relay_ready = HDR_RELAY_READY.is_file()
+        relay_ready = bridge and HDR_RELAY_READY.is_file()
         if self.record_relay and not relay_ready:
             self.stop_recording()
         self.refresh_bridge_state(now)
@@ -1278,9 +1456,13 @@ class CaptureWindow(Gtk.ApplicationWindow):
                 self.stop_recording()
             self.stop_preview()
             self.retry_after = now + 2
-        if not self.preview and readable and now >= self.retry_after:
+        if not self.preview and readable and now >= self.retry_after and not self.stop_pending:
+            if not bridge:
+                self.refresh_capture_inputs()
+                device = self.selected_video_node()
             try:
-                self.start_preview(device)
+                if device:
+                    self.start_preview(device)
             except (GLib.Error, RuntimeError) as err:
                 self._preview_error = str(err)
                 self.retry_after = now + 5
@@ -1305,7 +1487,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
             dynamic_range = "HDR10" if self.hdr_input else "SDR"
             preview_info = "\nTone-mapped SDR preview" if self.tonemapped_preview else ""
             status_text = self.bridge_state.get("StatusText", "")
-            if status_text.startswith("video:"):
+            if bridge and status_text.startswith("video:"):
                 fallback = re.search(r" · (USB fallback at [0-9]+ Mbps)(?: ·|$)", status_text)
                 if fallback:
                     preview_info += f"\n{fallback[1]}"
@@ -1332,6 +1514,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
             self.stop_monitor()
             self.update_audio_meters()
         self.audio_status.set_label(audio_status)
+        self.sync_input_sensitivity()
         self.listen.set_sensitive(live_audio or monitoring)
         self.snapshot.set_sensitive(receiving and not self.snapshot_busy and not self.control_pending)
         self.update_record_stats(now)
@@ -1352,7 +1535,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
                 raise RuntimeError("Wait until the preview receives video.")
             destination = self.new_capture_path("Capture", self.container)
             quantizer = QUALITY[self.quality][1]
-            if is_hdr10(caps) and HDR_RELAY_READY.is_file():
+            if self.using_bridge() and is_hdr10(caps) and HDR_RELAY_READY.is_file():
                 self.begin_recording(caps, destination, quantizer, relay=True)
             else:
                 self.start_raw_recording(caps, destination, quantizer, self.recording_encoders(caps))
@@ -1429,6 +1612,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
                 pass
             raise
         self.destination, self.recording = destination, pipeline
+        self.sync_input_sensitivity()
         self.record_partial = partial
         now = time.monotonic()
         self.record_started = None if relay or hardware else now
@@ -1660,6 +1844,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         if no_encoded_video:
             error = error or "The encoder stopped before producing video."
         self.recording = None
+        self.sync_input_sensitivity()
         no_keyframe = self.record_relay is not None and self.record_relay() is None
         self.record_relay = None
         self.record_hardware = self.record_backend = None
@@ -1733,6 +1918,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
             return True
         self.stop_preview()
         self.closed = True
+        self.capture_devices.close()
         if self.monitor_save_source:
             GLib.source_remove(self.monitor_save_source)
             self.save_monitor_volume()

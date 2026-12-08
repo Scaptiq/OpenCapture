@@ -112,6 +112,37 @@ def section(parent, title):
     return block
 
 
+def input_selector(title):
+    group = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+    caption = Gtk.Label(label=title, use_underline=True, xalign=0)
+    dropdown = Gtk.DropDown.new_from_strings([])
+    dropdown.set_hexpand(True)
+    dropdown.set_enable_search(True)
+    caption.set_mnemonic_widget(dropdown)
+    dropdown.update_property([Gtk.AccessibleProperty.LABEL], [caption.get_text()])
+
+    def setup(_factory, item):
+        label = Gtk.Label(xalign=0)
+        label.set_ellipsize(Pango.EllipsizeMode.END)
+        label.set_max_width_chars(24)
+        item.set_child(label)
+
+    def bind(_factory, item):
+        label = item.get_child()
+        name = item.get_item().get_string()
+        label.set_text(name)
+        label.set_tooltip_text(name)
+
+    factory = Gtk.SignalListItemFactory()
+    factory.connect("setup", setup)
+    factory.connect("bind", bind)
+    dropdown.set_factory(factory)
+    dropdown.set_list_factory(factory)
+    group.append(caption)
+    group.append(dropdown)
+    return group, dropdown
+
+
 def build_controls(window):
     panel = inset(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20), 16)
     scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, min_content_width=232)
@@ -119,6 +150,8 @@ def build_controls(window):
     scroll.set_child(panel)
 
     signal = section(panel, "Signal")
+    selector, window.capture_input = input_selector("_Capture input")
+    signal.append(selector)
     window.status = text("Looking for the bridge", wrap=True)
     window.signal_detail = text("", "secondary", wrap=True)
     signal.append(window.status)
@@ -144,9 +177,12 @@ def build_controls(window):
     status_actions = Gtk.Box(spacing=6)
     status_actions.append(button("Diagnostics", "dialog-information-symbolic", window.show_diagnostics))
     signal.append(status_actions)
-    signal.append(button("Device settings", "preferences-system-symbolic", window.show_device_settings))
+    window.device_settings = button("Device settings", "preferences-system-symbolic", window.show_device_settings)
+    signal.append(window.device_settings)
 
     audio = section(panel, "HDMI audio")
+    window.audio_input_control, window.audio_input = input_selector("_Audio input")
+    audio.append(window.audio_input_control)
     window.audio_status = text("Waiting for audio", "secondary", wrap=True)
     audio.append(window.audio_status)
     levels = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
