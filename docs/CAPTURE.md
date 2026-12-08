@@ -149,6 +149,31 @@ problem from firmware, source timing, decoder, encoder or storage limits.
 
 ## Validation status
 
+OpenCapture package 0.1.0-6 was installed through Octopi in CachyOS. After a
+reboot, the packaged system service was active at the login screen and both
+virtual video devices existed. In the USB-disabled test VM, OBS and
+OpenCapture displayed separate synthetic feeds concurrently, and closing
+OpenCapture left the OBS feed moving. A synthetic recording decoded as H.264
+video and Opus audio. The live-hardware checks below remain open.
+
+### Native Linux acceptance test
+
+1. Connect the 4K X directly to a native CachyOS host. Keep VMware USB
+   passthrough disabled on the Windows host, where the VMware USB driver
+   crashed during earlier tests.
+2. With the PS5 sending HDMI, start OBS before launching OpenCapture. Add
+   **Elgato 4K X (Bridge)** as a V4L2 source. Check that the input shows motion
+   and that the OBS capture FPS remains stable.
+3. Keep OBS recording while you open OpenCapture. In **Diagnostics**, check
+   the USB link and active resolution. Record a clip containing a visible
+   action with a matching sound, then close OpenCapture. Verify that OBS
+   recorded continuously and that the OpenCapture file has matching picture
+   and HDMI audio.
+4. Between recordings, verify one supported device setting and confirm the
+   bridge returns. Test USB reconnect separately and check whether OBS
+   automatically reopens its source. Verify 4K60, higher FPS and HDR
+   independently when the input and host support those modes.
+
 Automated unit tests cover UVC descriptor parsing, frame header stripping and
 error-frame dropping, V4L2 output format struct encoding, diagnostic speed/sysfs
 checks, and CLI argument validation. Physical 4K X hardware tests in a CachyOS
