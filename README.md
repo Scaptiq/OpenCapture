@@ -38,7 +38,10 @@ Use **Snapshot** to save a PNG at the bridge's video resolution, including
 during a recording. **Library** lists recent recordings and snapshots in your
 current save folder and opens them with your default apps. Turn on **Monitor**
 to listen to HDMI audio through your desktop output. The monitoring volume
-only changes local playback. Press **F11** to enlarge the preview.
+only changes local playback. If the audio source connects later, it becomes
+available automatically. A recording keeps the tracks it had when it started.
+If HDMI audio disconnects during a recording, video continues and the next
+recording can include the reconnected audio. Press **F11** to enlarge the preview.
 
 ### Capture HDR10 from the 4K X
 

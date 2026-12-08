@@ -74,6 +74,12 @@ DEVICE_ACTIONS = (
 VIDEO_PIPELINE = (
     "v4l2src name=input io-mode=mmap ! queue ! decodebin"
 )
+AUDIO_CHAIN = (
+    "pulsesrc name=audio provide-clock=false ! audioconvert ! audioresample"
+    " ! audio/x-raw,format=S16LE,layout=interleaved,rate=48000,channels=2"
+    " ! level interval=100000000"
+    " ! appsink name=audio_frames emit-signals=true sync=false async=false max-buffers=8 drop=true"
+)
 DISPLAY_CHAIN = (
     " ! queue leaky=downstream max-size-buffers=2 ! videorate drop-only=true max-rate=30"
     " ! videoconvertscale ! video/x-raw,width=960,height=540,pixel-aspect-ratio=1/1{format}"
@@ -121,21 +127,17 @@ def usb_card():
 
 
 def hdmi_audio():
-    monitor = Gst.DeviceMonitor.new()
-    monitor.add_filter("Audio/Source", None)
-    if not monitor.start():
+    # Resolve the address in the same audio server namespace used by pulsesrc.
+    provider = Gst.DeviceProviderFactory.get_by_name("pulsedeviceprovider")
+    if not provider:
         return None
-    try:
-        for device in monitor.get_devices():
-            props = device.get_properties()
-            if not props:
-                continue
-            for key in ("node.name", "device.name"):
-                name = props.get_string(key) or ""
-                if name.startswith("alsa_input.usb-Elgato_Elgato_4K_X"):
-                    return name
-    finally:
-        monitor.stop()
+    for device in provider.get_devices():
+        if not device.has_classes("Audio/Source"):
+            continue
+        source = device.create_element(None)
+        name = source.get_property("device") if source else None
+        if name and name.startswith("alsa_input.usb-Elgato_Elgato_4K_X") and not name.endswith(".monitor"):
+            return name
     return None
 
 
@@ -198,6 +200,10 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.hdr_relay = False
         self.record_relay = None
         self.record_hardware = self.record_backend = None
+        self.audio_capture = None
+        self.audio_started = self.audio_check_after = 0.0
+        self.audio_check_pending = False
+        self.audio_error = None
         self.tonemapped_preview = None
         self.tonemapped_retry_after = 0.0
         self.retry_after = 0.0
@@ -393,6 +399,8 @@ class CaptureWindow(Gtk.ApplicationWindow):
             info.append("USB card: Not detected")
         if self._preview_error:
             info.append(f"Preview error: {self._preview_error}")
+        if self.audio_error:
+            info.append(f"HDMI audio error: {self.audio_error}")
         diagnostics = "\n".join(info)
         area.set_text(diagnostics)
         copy = Gtk.Button(label="Copy diagnostics", halign=Gtk.Align.END)
@@ -447,7 +455,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
             self.stop_monitor()
             return
         try:
-            frames = self.preview.get_by_name("audio_frames") if self.preview else None
+            frames = self.audio_capture.get_by_name("audio_frames") if self.audio_capture else None
             caps = frames.get_static_pad("sink").get_current_caps() if frames else None
             if not caps:
                 raise RuntimeError("Wait until HDMI audio is available.")
@@ -614,11 +622,14 @@ class CaptureWindow(Gtk.ApplicationWindow):
             self.frame_count += 1
         return Gst.PadProbeReturn.OK
 
-    def forward_frame(self, sink, target):
+    def forward_frame(self, sink, target, audio_source=None):
         sample = sink.emit("pull-sample")
         if not sample:
             return Gst.FlowReturn.OK
         if target == "record_audio":
+            # The audio server may move a live stream when its device disappears.
+            if not self.audio or audio_source.get_property("current-device") != self.audio:
+                return Gst.FlowReturn.OK
             self.last_audio = time.monotonic()
             output = self.monitor_input
             if output:
@@ -651,7 +662,6 @@ class CaptureWindow(Gtk.ApplicationWindow):
         return Gst.FlowReturn.OK
 
     def start_preview(self, device):
-        self.audio = hdmi_audio()
         description = (
             VIDEO_PIPELINE + " ! video/x-raw ! tee name=video"
             " video. ! valve name=raw_screen drop-mode=forward-sticky-events"
@@ -660,17 +670,8 @@ class CaptureWindow(Gtk.ApplicationWindow):
             + " video. ! queue leaky=downstream max-size-buffers=2"
             " ! appsink name=frames emit-signals=true sync=false async=false max-buffers=2 drop=true"
         )
-        if self.audio:
-            description += (
-                " pulsesrc name=audio ! audioconvert ! audioresample"
-                " ! audio/x-raw,rate=48000,channels=2 ! level interval=100000000"
-                " ! appsink name=audio_frames emit-signals=true sync=false async=false max-buffers=8 drop=true"
-            )
         pipeline = Gst.parse_launch(description)
         pipeline.get_by_name("input").set_property("device", device)
-        if self.audio:
-            pipeline.get_by_name("audio").set_property("device", self.audio)
-            pipeline.get_by_name("audio_frames").connect("new-sample", self.forward_frame, "record_audio")
         screen = pipeline.get_by_name("screen")
         pipeline.get_by_name("frames").connect("new-sample", self.forward_frame, "record_input")
         pipeline.get_by_name("video").get_static_pad("sink").add_probe(
@@ -681,19 +682,82 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.preview = pipeline
         self.device = device
         self.last_video = time.monotonic()
+        self.audio_check_after = 0.0
+
+    def refresh_audio(self, now):
+        if self.audio_capture:
+            if now - max(self.audio_started, self.last_audio) > 3:
+                self.stop_audio_capture("No audio samples arrived from the 4K X.")
+            return
+        if not self.preview or self.audio_check_pending or now < self.audio_check_after:
+            return
+        preview = self.preview
+        self.audio_check_pending = True
+        self.audio_check_after = now + 3
+
+        def find_device():
+            try:
+                device = hdmi_audio()
+            except (GLib.Error, RuntimeError) as err:
+                GLib.idle_add(complete, None, str(err))
+            else:
+                GLib.idle_add(complete, device, None)
+
+        def complete(device, error):
+            self.audio_check_pending = False
+            if self.closed or self.preview != preview:
+                return GLib.SOURCE_REMOVE
+            if error:
+                self.audio_error = error
+            if device:
+                try:
+                    self.start_audio_capture(device)
+                except (GLib.Error, RuntimeError) as err:
+                    self.audio_error = str(err)
+            return GLib.SOURCE_REMOVE
+
+        Thread(target=find_device, daemon=True).start()
+
+    def start_audio_capture(self, device):
+        capture = Gst.parse_bin_from_description(AUDIO_CHAIN, False)
+        source = capture.get_by_name("audio")
+        source.set_property("device", device)
+        capture.get_by_name("audio_frames").connect("new-sample", self.forward_frame, "record_audio", source)
+        if self.preview.add(capture) is False:
+            raise RuntimeError("The HDMI audio pipeline could not be attached.")
+        self.audio_capture, self.audio = capture, device
+        self.audio_started = time.monotonic()
+        # Attaching to the running preview keeps audio and video on the same timeline.
+        if not capture.sync_state_with_parent():
+            self.stop_audio_capture()
+            raise RuntimeError("The HDMI audio pipeline could not start.")
+        self.audio_error = None
+
+    def stop_audio_capture(self, error=None):
+        capture, self.audio_capture = self.audio_capture, None
+        audio, self.record_audio = self.record_audio, None
+        self.audio = None
+        self.last_audio = 0.0
+        self.audio_error = error
+        if audio:
+            audio.emit("end-of-stream")
+            self.note.set_label("HDMI audio disconnected. This recording continues with video.")
+        if capture:
+            capture.set_state(Gst.State.NULL)
+            self.preview.remove(capture)
+        self.stop_monitor()
 
     def stop_preview(self):
-        self.stop_monitor()
+        self.stop_audio_capture()
         self.stop_tonemapped_preview()
         if self.preview:
             self.dispose_pipeline(self.preview)
             self.preview = None
-        self.device = self.audio = None
+        self.device = None
         self.mode = ""
         self.hdr_input = False
         self.hdr_relay = False
         self.sync_preferences()
-        self.last_audio = 0.0
         self.picture.set_paintable(None)
         self.meter.set_value(0)
 
@@ -780,8 +844,10 @@ class CaptureWindow(Gtk.ApplicationWindow):
             self.signal_detail.set_label("")
             self.empty_title.set_label(status)
             self.hint.set_label(hint)
-        live_audio = bool(self.preview and now - self.last_audio <= 1.5)
-        self.audio_status.set_label("Audio available" if live_audio else "Waiting for audio")
+        self.refresh_audio(now)
+        live_audio = bool(self.audio_capture and now - self.last_audio <= 1.5)
+        audio_status = "Reconnecting HDMI audio" if self.audio_error else "Waiting for audio"
+        self.audio_status.set_label("Audio available" if live_audio else audio_status)
         self.listen.set_sensitive(live_audio)
         self.monitor_volume.set_sensitive(live_audio)
         if not live_audio:
@@ -882,7 +948,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.update_record_stats(time.monotonic())
 
     def raw_recording_pipeline(self, caps, muxer, container, quantizer, hardware):
-        audio_frames = self.preview.get_by_name("audio_frames")
+        audio_frames = self.audio_capture.get_by_name("audio_frames") if self.audio_capture else None
         audio_caps = None
         if audio_frames and time.monotonic() - self.last_audio < 1:
             audio_caps = audio_frames.get_static_pad("sink").get_current_caps()
@@ -989,12 +1055,12 @@ class CaptureWindow(Gtk.ApplicationWindow):
         if not self.stop_pending:
             self.stop_pending = True
             self.record.set_label("Saving…")
+            audio = self.record_audio
             self.record_input = self.record_audio = None
             if self.record_relay:
                 self.recording.send_event(Gst.Event.new_eos())
             else:
                 self.recording.get_by_name("input").emit("end-of-stream")
-                audio = self.recording.get_by_name("audio")
                 if audio:
                     audio.emit("end-of-stream")
             GLib.timeout_add_seconds(8, self.save_timeout, self.recording)
@@ -1052,18 +1118,22 @@ class CaptureWindow(Gtk.ApplicationWindow):
                 self.note.set_label(f"SDR preview interrupted. {error.message}")
                 self.tonemapped_retry_after = time.monotonic() + 5
             elif pipeline == self.preview:
-                if self.recording and not self.record_relay:
-                    self.stop_recording()
-                self.stop_preview()
-                self._preview_error = error.message
-                self.retry_after = time.monotonic() + 5
+                if self.audio_capture and message.src.has_as_ancestor(self.audio_capture):
+                    self.stop_audio_capture(error.message)
+                elif message.src == pipeline or message.src.has_as_ancestor(pipeline):
+                    if self.recording and not self.record_relay:
+                        self.stop_recording()
+                    self.stop_preview()
+                    self._preview_error = error.message
+                    self.retry_after = time.monotonic() + 5
         elif message.type == Gst.MessageType.EOS and pipeline == self.recording:
             self.finish_recording()
         elif message.type == Gst.MessageType.ELEMENT and pipeline == self.recording and self.record_relay:
             data = message.get_structure()
             if data and data.has_name("GstUDPSrcTimeout"):
                 self.stop_recording()
-        elif message.type == Gst.MessageType.ELEMENT and pipeline == self.preview:
+        elif (message.type == Gst.MessageType.ELEMENT and pipeline == self.preview and self.audio_capture
+              and message.src.has_as_ancestor(self.audio_capture)):
             data = message.get_structure()
             if data and data.has_name("level"):
                 values = data.get_value("rms")
