@@ -129,6 +129,20 @@ DISPLAY_CHAIN = (
     # Keep the scaled frames in system memory for virtual display drivers.
     " ! identity drop-allocation=true ! gtk4paintablesink name=screen sync=false async=false"
 )
+BUFFER_COPY_FLAGS = (
+    Gst.BufferCopyFlags.FLAGS | Gst.BufferCopyFlags.TIMESTAMPS
+    | Gst.BufferCopyFlags.META | Gst.BufferCopyFlags.MEMORY
+)
+
+
+def retimestamped_buffer(buffer, pts):
+    # PyGObject Buffer.copy() takes another reference to the same buffer.
+    # Copy its header while sharing the image or audio memory across branches.
+    copy = buffer.copy_region(BUFFER_COPY_FLAGS, 0, buffer.get_size())
+    if copy is not None:
+        copy.pts = pts
+        copy.dts = Gst.CLOCK_TIME_NONE
+    return copy
 
 
 @dataclass(frozen=True)
@@ -1379,6 +1393,9 @@ class CaptureWindow(Gtk.ApplicationWindow):
         sample = sink.emit("pull-sample")
         if not sample:
             return Gst.FlowReturn.OK
+        incoming = sample.get_buffer()
+        if incoming is None:
+            return Gst.FlowReturn.OK
         if target == "record_audio":
             # The audio server may move a live stream when its device disappears.
             device = self.audio
@@ -1387,9 +1404,9 @@ class CaptureWindow(Gtk.ApplicationWindow):
             self.last_audio = time.monotonic()
             output = self.monitor_input
             if output:
-                buffer = sample.get_buffer().copy()
-                buffer.pts = buffer.dts = Gst.CLOCK_TIME_NONE
-                output.emit("push-buffer", buffer)
+                buffer = retimestamped_buffer(incoming, Gst.CLOCK_TIME_NONE)
+                if buffer is not None:
+                    output.emit("push-buffer", buffer)
         else:
             with self.snapshot_lock:
                 destination = self.snapshot_target
@@ -1402,7 +1419,6 @@ class CaptureWindow(Gtk.ApplicationWindow):
                 return Gst.FlowReturn.OK
             if not sample.get_caps().is_equal(source.get_property("caps")):
                 return Gst.FlowReturn.OK
-            incoming = sample.get_buffer()
             segment = sample.get_segment()
             pts = Gst.CLOCK_TIME_NONE
             if segment and incoming.pts != Gst.CLOCK_TIME_NONE:
@@ -1411,9 +1427,9 @@ class CaptureWindow(Gtk.ApplicationWindow):
                 pts = sink.get_current_running_time()
             if pts == Gst.CLOCK_TIME_NONE or pts < self.record_origin:
                 return Gst.FlowReturn.OK
-            buffer = incoming.copy()
-            buffer.pts = pts - self.record_origin
-            buffer.dts = Gst.CLOCK_TIME_NONE
+            buffer = retimestamped_buffer(incoming, pts - self.record_origin)
+            if buffer is None:
+                return Gst.FlowReturn.OK
             pushed = source.emit("push-buffer", buffer)
             if (target == "record_audio" and pushed == Gst.FlowReturn.OK
                     and source is self.record_audio and self.record_audio_device is None):
