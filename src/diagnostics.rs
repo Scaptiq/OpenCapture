@@ -251,16 +251,19 @@ pub(crate) fn detect_hypervisor(sys_root: &Path) -> Option<String> {
     }
 }
 
-pub(crate) fn read_4kx_link_speed_mbps(sys_root: &Path) -> Option<u32> {
+pub(crate) fn read_4kx_link_speed_mbps(sys_root: &Path, bus: u8, address: u8, pid: u16) -> Option<u32> {
     let devices = fs::read_dir(sys_root.join("bus/usb/devices")).ok()?;
     for entry in devices.flatten() {
         let path = entry.path();
-        if read_4kx_pid(&path).is_none() {
+        if read_4kx_pid(&path) != Some(pid)
+            || attribute(&path, "busnum").and_then(|value| value.parse().ok()) != Some(bus)
+            || attribute(&path, "devnum").and_then(|value| value.parse().ok()) != Some(address)
+        {
             continue;
         }
-        if let Some(speed) = attribute(&path, "speed").and_then(|s| s.parse::<u32>().ok()) {
-            return Some(speed);
-        }
+        return attribute(&path, "speed")
+            .and_then(|value| value.parse().ok())
+            .filter(|&speed| speed > 0);
     }
     None
 }
@@ -452,6 +455,35 @@ mod tests {
         for value in [None, Some("garbage"), Some("0")] {
             assert!(link_advice(value).contains("unknown"));
         }
+    }
+
+    #[test]
+    fn link_speed_belongs_to_the_selected_bus_address_and_product() {
+        let root =
+            std::env::temp_dir().join(format!("opencapture-selected-link-{}", std::process::id()));
+        for (port, bus, address, pid, speed) in [
+            ("1-2", "1", "11", "009b", "5000"),
+            ("2-1", "2", "11", "009b", "10000"),
+            ("2-2", "2", "22", "009c", "480"),
+        ] {
+            let device = root.join("bus/usb/devices").join(port);
+            fs::create_dir_all(&device).unwrap();
+            for (file, value) in [
+                ("idVendor", "0fd9"),
+                ("idProduct", pid),
+                ("busnum", bus),
+                ("devnum", address),
+                ("speed", speed),
+            ] {
+                fs::write(device.join(file), value).unwrap();
+            }
+        }
+        assert_eq!(read_4kx_link_speed_mbps(&root, 1, 11, 0x009b), Some(5000));
+        assert_eq!(read_4kx_link_speed_mbps(&root, 2, 11, 0x009b), Some(10000));
+        assert_eq!(read_4kx_link_speed_mbps(&root, 2, 22, 0x009c), Some(480));
+        assert_eq!(read_4kx_link_speed_mbps(&root, 2, 22, 0x009b), None);
+        assert_eq!(read_4kx_link_speed_mbps(&root, 2, 99, 0x009b), None);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -59,6 +59,7 @@ BRIDGE_MESSAGES = {
     "output-wait": ("Preparing capture output", "Waiting for the bridge to publish video frames."),
     "retrying": ("Capture interrupted", "The bridge will retry automatically. Open Diagnostics for details."),
     "config-error": ("Bridge settings are invalid", "Open Diagnostics for details."),
+    "mode-error": ("Capture mode unavailable", "Choose a supported capture preset in Device settings."),
 }
 QUALITY = {"compact": ("Compact", 28), "balanced": ("Balanced", 23), "high": ("High quality", 18)}
 FORMATS = {"mkv": "MKV", "mp4": "MP4"}
@@ -848,7 +849,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
             if self._preview_error:
                 return "Preview unavailable", "The bridge has delivered frames. Open Diagnostics for the preview error."
             return "Opening preview", "The bridge has delivered frames. Waiting for the preview to receive them."
-        if phase == "opening" and detail.strip():
+        if phase in {"opening", "mode-error"} and detail.strip():
             return BRIDGE_MESSAGES[phase][0], detail.strip()
         if phase in BRIDGE_MESSAGES:
             return BRIDGE_MESSAGES[phase]
@@ -1227,6 +1228,11 @@ class CaptureWindow(Gtk.ApplicationWindow):
             self.update_tonemapped_preview(now)
             dynamic_range = "HDR10" if self.hdr_input else "SDR"
             preview_info = "\nTone-mapped SDR preview" if self.tonemapped_preview else ""
+            status_text = self.bridge_state.get("StatusText", "")
+            if status_text.startswith("video:"):
+                fallback = re.search(r" · (USB fallback at [0-9]+ Mbps)(?: ·|$)", status_text)
+                if fallback:
+                    preview_info += f"\n{fallback[1]}"
             self.signal_detail.set_label(f"{fps:.0f} fps decoded · {dynamic_range}{preview_info}")
         else:
             status, hint = self.waiting_for_video(device, readable)

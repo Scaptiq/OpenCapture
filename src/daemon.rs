@@ -50,6 +50,19 @@ const UDEV_RULES_PATH: &str = "/etc/udev/rules.d/99-elgato4k.rules";
 const MODPROBE_PATH: &str = "/etc/modprobe.d/elgato4k.conf";
 const MODULES_LOAD_PATH: &str = "/etc/modules-load.d/elgato4k.conf";
 
+type CaptureMode = (CaptureFormat, u16, u16, u32);
+
+// P010 modes in Elgato's 4K X capture format matrix, ordered by detail.
+const HDR_MODES: [(u16, u16, u32, u32); 7] = [
+    (3840, 2160, 30, 10000),
+    (2560, 1440, 60, 10000),
+    (2560, 1440, 30, 5000),
+    (1920, 1080, 120, 10000),
+    (1920, 1080, 60, 5000),
+    (1280, 720, 120, 5000),
+    (1280, 720, 60, 5000),
+];
+
 /// Configuration for [`run_daemon`] and `auto` capture resolution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DaemonConfig {
@@ -389,19 +402,9 @@ fn choose_hdr_mode(
     speed_mbps: Option<u32>,
     is_vm: bool,
 ) -> Result<(CaptureFormat, u16, u16, u32), ElgatoError> {
-    // P010 modes in Elgato's 4K X capture format matrix, ordered by detail.
-    const MODES: [(u16, u16, u32, u32); 7] = [
-        (3840, 2160, 30, 10000),
-        (2560, 1440, 60, 10000),
-        (2560, 1440, 30, 5000),
-        (1920, 1080, 120, 10000),
-        (1920, 1080, 60, 5000),
-        (1280, 720, 120, 5000),
-        (1280, 720, 60, 5000),
-    ];
     let link_mbps = speed_mbps.unwrap_or(5000);
     let auto_in_vm = is_vm && req_size.is_none() && req_fps.is_none();
-    for (width, height, fps, min_link) in MODES {
+    for (width, height, fps, min_link) in HDR_MODES {
         if link_mbps < min_link
             || (auto_in_vm && height == 2160)
             || req_size.is_some_and(|size| size != (width, height))
@@ -416,6 +419,57 @@ fn choose_hdr_mode(
     Err(ElgatoError::UvcTransfer(format!(
         "No compatible HDR10 (P010) mode advertised by the 4K X at {link_mbps} Mbps. Check the USB link or choose a lower HDR preset."
     )))
+}
+
+fn choose_bridge_mode(
+    modes: &[UvcVideoMode],
+    config: &DaemonConfig,
+    speed: Option<u32>,
+    is_vm: bool,
+    allow_fallback: bool,
+) -> Result<(CaptureMode, Option<u32>), ElgatoError> {
+    if allow_fallback
+        && let Some(link @ 5000..=9999) = speed
+        && let (Some(format), Some((width, height)), Some(fps)) =
+            (config.format, config.size, config.fps)
+    {
+        let hdr = format == CaptureFormat::P010;
+        let needs_10g = if hdr {
+            HDR_MODES.contains(&(width, height, fps, 10000))
+        } else {
+            format == CaptureFormat::Yu12 && (width, height, fps) == (3840, 2160, 60)
+        };
+        if needs_10g {
+            let supported = |&(format, width, height, fps): &CaptureMode| {
+                select_mode(modes, format, width, height, fps).is_ok()
+            };
+            let alternative = if hdr {
+                HDR_MODES.into_iter()
+                    .filter(|&(w, h, _, min_link)| w <= width && h <= height && min_link <= link)
+                    .map(|(w, h, fps, _)| (CaptureFormat::P010, w, h, fps))
+                    .find(supported)
+            } else {
+                // Preserving the loopback format and dimensions first makes it easier
+                // for an existing OBS source to keep reading after the reconnect.
+                [
+                    (CaptureFormat::Yu12, 3840, 2160, 30),
+                    (CaptureFormat::Mjpg, 3840, 2160, 60),
+                    (CaptureFormat::Yu12, 1920, 1080, 60),
+                    (CaptureFormat::Nv12, 1920, 1080, 60),
+                    (CaptureFormat::Mjpg, 1920, 1080, 60),
+                ]
+                .into_iter()
+                .find(supported)
+            };
+            return alternative.map(|mode| (mode, Some(link))).ok_or_else(|| {
+                ElgatoError::UvcTransfer(format!(
+                    "The {format} {width}x{height} at {fps} fps preset needs 10 Gbps. No compatible fallback is advertised at {link} Mbps."
+                ))
+            });
+        }
+    }
+    choose_best_mode(modes, config.format, config.size, config.fps, speed, is_vm)
+        .map(|mode| (mode, None))
 }
 
 fn sleep_interruptible(total: Duration) {
@@ -539,6 +593,11 @@ pub fn run_daemon(
         .inspect_err(|err| status.publish("config-error", err))?;
     let publish_hdr_obs = std::env::var("OPENCAPTURE_HDR_OBS").as_deref() == Ok("1")
         && overrides.v4l2_out.is_none();
+    let managed_preset = std::env::var("OPENCAPTURE_PRESET_FALLBACK").as_deref() == Ok("1")
+        && overrides.format.is_some()
+        && overrides.size.is_some()
+        && overrides.fps.is_some()
+        && overrides.v4l2_out.is_none();
     platform::install_signal_handlers();
 
     let mut announced_usb_wait = false;
@@ -596,16 +655,22 @@ pub fn run_daemon(
         announced_v4l2_wait = false;
 
         let sys_root = Path::new("/sys");
-        let speed_mbps = read_4kx_link_speed_mbps(sys_root);
+        let speed_mbps = read_4kx_link_speed_mbps(
+            sys_root,
+            info.device.bus_number(),
+            info.device.address(),
+            info.pid,
+        );
         let is_vm = detect_hypervisor(sys_root).is_some();
+        let packaged_output =
+            uses_packaged_obs_output(sys_root, Path::new("/dev"), cfg.v4l2_out.as_deref());
 
-        let (format, width, height, fps) = match choose_best_mode(
+        let ((format, width, height, fps), fallback_link) = match choose_bridge_mode(
             &info.modes,
-            cfg.format,
-            cfg.size,
-            cfg.fps,
+            &cfg,
             speed_mbps,
             is_vm,
+            managed_preset && packaged_output,
         ) {
             Ok(m) => m,
             Err(err) => {
@@ -618,9 +683,7 @@ pub fn run_daemon(
 
         let preview = find_labeled_loopback(sys_root, Path::new("/dev"), PREVIEW_CARD_LABEL, None)
             .filter(|device| device != &v4l2_dev);
-        let convert_hdr = format == CaptureFormat::P010
-            && publish_hdr_obs
-            && uses_packaged_obs_output(sys_root, Path::new("/dev"), cfg.v4l2_out.as_deref());
+        let convert_hdr = format == CaptureFormat::P010 && publish_hdr_obs && packaged_output;
         let conversion_input = convert_hdr
             .then(|| find_labeled_loopback(sys_root, Path::new("/dev"), HDR_CONVERSION_CARD_LABEL, None))
             .flatten();
@@ -661,7 +724,6 @@ pub fn run_daemon(
                 continue;
             }
         }
-        drop(info);
         drop(usb_ctx);
 
         eprintln!(
@@ -684,10 +746,14 @@ pub fn run_daemon(
             quiet: true,
         };
 
-        let mode = format!("{format} {width}×{height} at {fps} fps selected");
+        let mut mode = format!("{format} {width}×{height} at {fps} fps selected");
+        if let Some(link) = fallback_link {
+            mode.push_str(&format!(" · USB fallback at {link} Mbps"));
+            eprintln!("{mode}");
+        }
         status.publish("opening", &mode);
         let mut report = |progress| status.report_capture(&mode, progress);
-        match run_capture_with_preview(&opts, preview, convert_hdr, Some(&mut report)) {
+        match run_capture_with_preview(&opts, preview, convert_hdr, Some(info), Some(&mut report)) {
             Ok(()) => {
                 if platform::stop_requested() {
                     break;
@@ -1083,6 +1149,89 @@ mod tests {
             choose_best_mode(&modes, p010, Some((3840, 2160)), Some(60), Some(10000), false)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn saved_sdr_preset_uses_an_advertised_fallback_until_the_link_recovers() {
+        use CaptureFormat::{Mjpg, Yu12};
+        let config = DaemonConfig::parse("FORMAT=yu12\nSIZE=3840x2160\nFPS=60").unwrap();
+        let mut modes = [
+            mode(Yu12, 3840, 2160, &[60, 30]),
+            mode(Mjpg, 3840, 2160, &[60]),
+            mode(Yu12, 1920, 1080, &[60]),
+        ];
+        modes[1].intervals_100ns = vec![166_833]; // 59.94 fps
+        let requested = ((Yu12, 3840, 2160, 60), None);
+        for rate in [Some(10000), None] {
+            assert_eq!(
+                choose_bridge_mode(&modes, &config, rate, false, true).unwrap(),
+                requested
+            );
+        }
+        assert_eq!(
+            choose_bridge_mode(&modes, &config, Some(5000), false, true).unwrap(),
+            ((Yu12, 3840, 2160, 30), Some(5000))
+        );
+        assert_eq!(
+            choose_bridge_mode(&modes[1..], &config, Some(5000), false, true).unwrap(),
+            ((Mjpg, 3840, 2160, 60), Some(5000))
+        );
+        assert_eq!(
+            choose_bridge_mode(&modes[2..], &config, Some(5000), false, true).unwrap(),
+            ((Yu12, 1920, 1080, 60), Some(5000))
+        );
+        assert_eq!(
+            choose_bridge_mode(&modes, &config, Some(5000), false, false).unwrap(),
+            requested
+        );
+        assert_eq!(
+            choose_bridge_mode(&modes, &config, Some(10000), false, true).unwrap(),
+            requested
+        );
+        let unsupported = [mode(Yu12, 3840, 2160, &[60])];
+        assert!(
+            choose_bridge_mode(&unsupported, &config, Some(5000), false, true)
+                .unwrap_err()
+                .to_string()
+                .contains("No compatible fallback")
+        );
+    }
+
+    #[test]
+    fn saved_hdr_presets_fall_back_to_p010_and_resume_the_requested_mode() {
+        use CaptureFormat::{Mjpg, P010};
+        let modes = [
+            mode(P010, 3840, 2160, &[30]),
+            mode(P010, 2560, 1440, &[60, 30]),
+            mode(P010, 1920, 1080, &[120, 60]),
+            mode(Mjpg, 3840, 2160, &[60]),
+        ];
+        for (requested, fallback) in [
+            ((3840, 2160, 30), (P010, 2560, 1440, 30)),
+            ((2560, 1440, 60), (P010, 2560, 1440, 30)),
+            ((1920, 1080, 120), (P010, 1920, 1080, 60)),
+        ] {
+            let (width, height, fps) = requested;
+            let config = DaemonConfig {
+                format: Some(P010),
+                size: Some((width, height)),
+                fps: Some(fps),
+                ..DaemonConfig::default()
+            };
+            assert_eq!(
+                choose_bridge_mode(&modes, &config, Some(5000), true, true).unwrap(),
+                (fallback, Some(5000))
+            );
+            assert_eq!(
+                choose_bridge_mode(&modes, &config, Some(10000), true, true).unwrap(),
+                ((P010, width, height, fps), None)
+            );
+            assert!(choose_bridge_mode(&modes[..1], &config, Some(5000), true, true).is_err());
+            assert!(choose_bridge_mode(&modes[3..], &config, Some(5000), true, true).is_err());
+            assert!(choose_bridge_mode(&modes, &config, Some(5000), true, false).is_err());
+            assert!(choose_bridge_mode(&modes, &config, None, true, true).is_err());
+            assert!(choose_bridge_mode(&modes, &config, Some(480), true, true).is_err());
+        }
     }
 
     #[test]

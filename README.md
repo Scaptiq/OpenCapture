@@ -72,6 +72,11 @@ link. OpenCapture checks known USB speeds before applying those presets. Set
 the matching OBS source format and recording frame rate.
 [Elgato's capture format matrix](https://help.elgato.com/hc/en-us/articles/23479175821069-Elgato-Game-Capture-4K-X-Supported-Resolutions-and-Frame-Rates)
 
+If the 4K X reconnects at 5 Gbps with a saved 10 Gbps preset, the bridge tries an
+advertised mode in the same dynamic range. It prefers uncompressed 4K30 as the
+fallback for uncompressed 4K60 to preserve the OBS pixel format. OpenCapture
+shows when a fallback is active and keeps the saved preset for the next reconnect.
+
 Open **Diagnostics** and select **USB modes** to see which formats,
 resolutions, and frame rates the card currently advertises. **Capture** shows
 the decoded input rate. During recording, OpenCapture also shows the rate

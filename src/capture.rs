@@ -1152,21 +1152,25 @@ pub(crate) struct CaptureProgress {
 
 /// Run high-throughput Bulk USB capture on the Elgato 4K X.
 pub fn run_capture(opts: &CaptureOptions) -> Result<(), Box<dyn std::error::Error>> {
-    run_capture_with_preview(opts, None, false, None)
+    run_capture_with_preview(opts, None, false, None, None)
 }
 
 pub(crate) fn run_capture_with_preview(
     opts: &CaptureOptions,
     preview: Option<&str>,
     require_preview: bool,
+    stream: Option<VideoStreamInfo>,
     mut progress: Option<&mut dyn FnMut(CaptureProgress)>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if opts.urb_count == 0 || opts.urb_size < 16 * 1024 {
         return Err("URB count must be >= 1 and URB size >= 16384 bytes".into());
     }
 
-    let usb_ctx = Context::new()?;
-    let info = find_4kx_video_stream(&usb_ctx)?;
+    let info = match stream {
+        Some(info) => info,
+        None => find_4kx_video_stream(&Context::new()?)?,
+    };
+    let usb_ctx = info.device.context();
     let (mode, interval) = select_mode(&info.modes, opts.format, opts.width, opts.height, opts.fps)?;
 
     let recovery = usb_recovery(Path::new("/sys"));
