@@ -21,7 +21,7 @@ The system bridge starts at boot so OBS can receive video with OpenCapture close
 | Preview | Live picture, HDMI audio meter, playback monitoring, fullscreen, and PNG snapshots |
 | Record | H.264 SDR or HEVC Main 10 HDR in MKV or MP4, with HDMI audio and a local recording library |
 | Configure | Select capture presets, HDMI range, EDID source, hardware tone mapping, or USB speed. Enable or disable the 4K X's custom EDID preset. |
-| Diagnose | See advertised USB modes, negotiated link speed, incoming frame rate, and recording frame adjustments |
+| Diagnose | See advertised USB modes, negotiated link speed, decoded input rate, and recording frame counts |
 | Use OBS | Capture from the independent **Elgato 4K X (Bridge)** V4L2 source |
 
 Hardware encoding uses Mesa VA-API on supported AMD GPUs or NVENC on supported
@@ -72,7 +72,10 @@ matching OBS source format and recording frame rate.
 
 Open **Diagnostics** and select **Advertised USB modes** to see which formats,
 resolutions, and frame rates the card currently advertises. **Capture** shows
-the frame rate received by the app.
+the decoded input rate. During recording, OpenCapture also shows the rate
+of encoded frames sent to the file muxer. Diagnostics reports when the
+recording feed queue filled up and how many frames were dropped or repeated
+farther along the recording path.
 
 ## Capture in HDR10
 

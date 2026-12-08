@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """OpenCapture desktop client for the independent 4K X bridge."""
 
+from dataclasses import dataclass
 from pathlib import Path
 import json
 import re
@@ -108,6 +109,15 @@ DISPLAY_CHAIN = (
     # Keep the scaled frames in system memory for virtual display drivers.
     " ! identity drop-allocation=true ! gtk4paintablesink name=screen sync=false async=false"
 )
+
+
+@dataclass(frozen=True)
+class RecordingVideoCounts:
+    frames_to_mux: int
+    feed_overruns: int
+    input_queue_drops: int | None
+    timing_drops: int
+    repeated_frames: int
 
 
 def configured_capture_preset(service, path=BRIDGE_MODE, legacy_path=LEGACY_CAPTURE_CONFIG):
@@ -295,6 +305,9 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.record_relay = None
         self.record_hardware = self.record_backend = None
         self.last_recording_video_counts = None
+        self.record_feed_overruns = 0
+        self.recording_rate_sample = (0, 0.0)
+        self.recording_fps = None
         self.audio_capture = None
         self.audio_started = self.audio_check_after = 0.0
         self.audio_check_pending = False
@@ -472,7 +485,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
             f"Configured capture preset: {configured_capture_preset(self.bridge_state)}",
             f"Preview device: {bridge_device() or 'Unavailable'}",
             f"Video mode: {self.mode or 'Waiting for frames'}",
-            f"Received frame rate: {frame_rate}",
+            f"Decoded video rate: {frame_rate}",
             f"Dynamic range: {'HDR10 capture' if self.hdr_input else 'SDR capture'}"
             if self.mode else "Dynamic range: Waiting for frames",
             f"HDMI audio: {self.audio or 'Unavailable'}",
@@ -480,6 +493,8 @@ class CaptureWindow(Gtk.ApplicationWindow):
         ]
         if self.record_backend:
             info.append(f"Recording encoder: {self.record_backend}")
+        if self.recording_fps is not None:
+            info.append(f"Video sent to mux: {self.recording_fps:.1f} fps")
         node = usb_card()
         if node:
             try:
@@ -494,13 +509,14 @@ class CaptureWindow(Gtk.ApplicationWindow):
             info.append(f"HDMI audio error: {self.audio_error}")
         counts = self.recording_video_counts() if self.recording else self.last_recording_video_counts
         if counts is not None:
-            queue_drops, timing_drops, repeats = counts
-            queue = queue_drops if queue_drops is not None else "Unavailable"
+            queue = counts.input_queue_drops if counts.input_queue_drops is not None else "Unavailable"
             heading = "Current recording" if self.recording else "Last recording"
             info.extend((
-                f"{heading} video queue drops: {queue}",
-                f"{heading} timing drops: {timing_drops}",
-                f"{heading} repeated frames: {repeats}",
+                f"{heading} frames sent to mux: {counts.frames_to_mux}",
+                f"{heading} feed overruns: {counts.feed_overruns}",
+                f"{heading} input queue drops: {queue}",
+                f"{heading} timing drops: {counts.timing_drops}",
+                f"{heading} repeated frames: {counts.repeated_frames}",
             ))
         return "\n".join(info)
 
@@ -847,6 +863,10 @@ class CaptureWindow(Gtk.ApplicationWindow):
             self.frame_count += 1
         return Gst.PadProbeReturn.OK
 
+    def record_feed_overrun(self, _queue):
+        if self.record_input is not None:
+            self.record_feed_overruns += 1
+
     def forward_frame(self, sink, target, audio_source=None):
         sample = sink.emit("pull-sample")
         if not sample:
@@ -892,13 +912,15 @@ class CaptureWindow(Gtk.ApplicationWindow):
             " video. ! valve name=raw_screen drop-mode=forward-sticky-events"
             # Keep the source color space and bit depth for GTK's display color management.
             + DISPLAY_CHAIN.format(format="")
-            + " video. ! queue leaky=downstream max-size-buffers=2"
+            + " video. ! queue name=record_feed leaky=downstream"
+            " max-size-buffers=2 max-size-bytes=0 max-size-time=0"
             " ! appsink name=frames emit-signals=true sync=false async=false max-buffers=2 drop=true"
         )
         pipeline = Gst.parse_launch(description)
         pipeline.get_by_name("input").set_property("device", device)
         screen = pipeline.get_by_name("screen")
         pipeline.get_by_name("frames").connect("new-sample", self.forward_frame, "record_input")
+        pipeline.get_by_name("record_feed").connect("overrun", self.record_feed_overrun)
         pipeline.get_by_name("video").get_static_pad("sink").add_probe(
             Gst.PadProbeType.BUFFER, self.preview_buffer
         )
@@ -1063,7 +1085,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
             self.update_tonemapped_preview(now)
             dynamic_range = "HDR10" if self.hdr_input else "SDR"
             preview_info = "\nTone-mapped SDR preview" if self.tonemapped_preview else ""
-            self.signal_detail.set_label(f"{fps:.0f} fps received · {dynamic_range}{preview_info}")
+            self.signal_detail.set_label(f"{fps:.0f} fps decoded · {dynamic_range}{preview_info}")
         else:
             status, hint = self.waiting_for_video(device, readable)
             self.status.set_label(status)
@@ -1159,8 +1181,12 @@ class CaptureWindow(Gtk.ApplicationWindow):
             raise
         self.destination, self.recording = destination, pipeline
         self.record_partial = partial
-        self.record_started = None if relay or hardware else time.monotonic()
+        now = time.monotonic()
+        self.record_started = None if relay or hardware else now
         self.record_origin = origin
+        self.record_feed_overruns = 0
+        self.recording_rate_sample = (0, now)
+        self.recording_fps = None
         self.record_input = source
         self.record_audio = audio
         self.record_audio_device = self.audio if audio else None
@@ -1225,7 +1251,8 @@ class CaptureWindow(Gtk.ApplicationWindow):
             "appsrc name=input is-live=true format=time max-buffers=8"
             " max-bytes=0 leaky-type=downstream"
             " ! videorate name=record_rate skip-to-first=true max-duplication-time=250000000 ! videoconvert"
-            f" ! {video_encoder}{video_caps} ! queue name=record_video ! mux.video_0"
+            f" ! {video_encoder}{video_caps} ! queue name=record_video"
+            " ! identity name=mux_video_counter signal-handoffs=false ! mux.video_0"
             f" {muxer} name=mux ! filesink name=file"
             + (" appsrc name=audio is-live=true format=time max-buffers=32"
                # The live mixer fills missing input with silence and finalizes when audio appsrc ends.
@@ -1288,7 +1315,12 @@ class CaptureWindow(Gtk.ApplicationWindow):
             return None
         source = self.recording.get_by_name("input")
         queue_drops = source.get_property("dropped") if source.find_property("dropped") else None
-        return queue_drops, rate.get_property("drop"), rate.get_property("duplicate")
+        counter = self.recording.get_by_name("mux_video_counter")
+        frames = counter.get_property("stats").get_value("num-buffers")
+        return RecordingVideoCounts(
+            frames, self.record_feed_overruns, queue_drops,
+            rate.get_property("drop"), rate.get_property("duplicate"),
+        )
 
     def update_record_stats(self, now):
         if self.record_hardware and self.record_started is None:
@@ -1314,9 +1346,18 @@ class CaptureWindow(Gtk.ApplicationWindow):
         label = f"{hours:02d}:{minutes:02d}:{seconds:02d}   {GLib.format_size(size)}"
         counts = self.recording_video_counts()
         if counts is not None:
-            queue_drops, timing_drops, repeats = counts
+            last_frames, sampled_at = self.recording_rate_sample
+            elapsed = now - sampled_at
+            if elapsed >= 0.5:
+                self.recording_fps = (counts.frames_to_mux - last_frames) / elapsed
+                self.recording_rate_sample = (counts.frames_to_mux, now)
+            if self.recording_fps is not None:
+                label += f"   ·   {self.recording_fps:.1f} fps to mux"
             adjustments = (
-                (queue_drops, "queue drops"), (timing_drops, "timing drops"), (repeats, "repeated")
+                (counts.feed_overruns, "feed overruns"),
+                (counts.input_queue_drops, "input drops"),
+                (counts.timing_drops, "timing drops"),
+                (counts.repeated_frames, "repeated"),
             )
             for count, description in adjustments:
                 if count:
@@ -1357,6 +1398,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         no_keyframe = self.record_relay is not None and self.record_relay() is None
         self.record_relay = None
         self.record_hardware = self.record_backend = None
+        self.recording_fps = None
         self.stop_pending = False
         self.record_started = None
         self.record.set_label("Record")
