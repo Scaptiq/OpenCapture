@@ -49,6 +49,7 @@ dependencies = [
 name = "elgato4k-linux"
 version = "0.2.5"
 dependencies = [
+ "libc",
  "rusb",
  "thiserror",
  "ureq",

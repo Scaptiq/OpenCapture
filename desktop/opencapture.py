@@ -13,7 +13,20 @@ from gi.repository import Gio, GLib, Gst, Gtk
 
 Gst.init(None)
 
-BRIDGE_LABEL = "Elgato 4K X (Bridge)"
+BRIDGE_LABEL = "OpenCapture Preview"
+DEVICE_ACTIONS = (
+    ("Restart capture bridge", ("restart",)),
+    ("HDMI range · Automatic", ("hdmi-range", "auto")),
+    ("HDMI range · Expand", ("hdmi-range", "expand")),
+    ("HDMI range · Shrink", ("hdmi-range", "shrink")),
+    ("EDID · Passthrough display", ("edid-source", "display")),
+    ("EDID · Merged", ("edid-source", "merged")),
+    ("EDID · Internal", ("edid-source", "internal")),
+    ("HDR to SDR tone mapping · On", ("hdr-map", "on")),
+    ("HDR to SDR tone mapping · Off", ("hdr-map", "off")),
+    ("USB mode · 5 Gbps", ("usb-speed", "5g")),
+    ("USB mode · 10 Gbps", ("usb-speed", "10g")),
+)
 VIDEO_PIPELINE = (
     "v4l2src name=input io-mode=mmap ! queue ! decodebin ! videoconvert"
 )
@@ -57,6 +70,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.preview = self.recording = self.record_input = self.record_audio = None
         self.device = self.audio = self.destination = None
         self.stop_pending = self.close_pending = False
+        self.control_pending = False
         self.frame_count = self.last_count = 0
         self.last_sample = time.monotonic()
         self.last_video = self.last_audio = 0.0
@@ -76,6 +90,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         toolbar.append(title)
         for label, callback in (
             ("Diagnostics", self.show_diagnostics),
+            ("Device settings", self.show_device_settings),
             ("Recording folder", self.choose_folder),
         ):
             button = Gtk.Button(label=label)
@@ -163,6 +178,63 @@ class CaptureWindow(Gtk.ApplicationWindow):
             except OSError:
                 continue
         area.set_text("\n".join(info))
+        dialog.present()
+
+    def show_device_settings(self, _button):
+        dialog = Gtk.Window(title="Device settings", modal=True, transient_for=self)
+        dialog.set_default_size(440, -1)
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        for side in ("top", "bottom", "start", "end"):
+            getattr(content, f"set_margin_{side}")(18)
+        dialog.set_child(content)
+        warning = Gtk.Label(
+            label="Applying a change interrupts capture in OpenCapture and OBS. End any recording first.",
+            xalign=0, wrap=True,
+        )
+        content.append(warning)
+        options = Gtk.DropDown.new_from_strings([label for label, _ in DEVICE_ACTIONS])
+        content.append(options)
+        button = Gtk.Button(label="Apply and restart bridge", sensitive=not self.recording)
+        button.add_css_class("suggested-action")
+        content.append(button)
+        result = Gtk.Label(xalign=0, wrap=True, selectable=True)
+        content.append(result)
+        if self.recording:
+            result.set_label("Stop the recording to change device settings.")
+
+        def finished(process, outcome):
+            self.control_pending = False
+            button.set_sensitive(True)
+            options.set_sensitive(True)
+            try:
+                _ok, _stdout, stderr = process.communicate_utf8_finish(outcome)
+                if process.get_successful():
+                    result.set_label("Done. The bridge is reconnecting.")
+                else:
+                    result.set_label((stderr or "").strip() or "The change was cancelled or failed.")
+            except GLib.Error as err:
+                result.set_label(err.message)
+
+        def apply(_button):
+            if self.control_pending or self.recording:
+                return
+            _, args = DEVICE_ACTIONS[options.get_selected()]
+            try:
+                process = Gio.Subprocess.new(
+                    ["/usr/bin/pkexec", "--disable-internal-agent",
+                     "/usr/lib/opencapture/opencapture-control", *args],
+                    Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE,
+                )
+            except GLib.Error as err:
+                result.set_label(err.message)
+                return
+            self.control_pending = True
+            button.set_sensitive(False)
+            options.set_sensitive(False)
+            result.set_label("Waiting for administrator approval…")
+            process.communicate_utf8_async(None, None, finished)
+
+        button.connect("clicked", apply)
         dialog.present()
 
     def watch(self, pipeline):
@@ -263,7 +335,9 @@ class CaptureWindow(Gtk.ApplicationWindow):
             self.status.set_label(f"{self.mode}   ·   {fps:.0f} fps received")
         else:
             self.status.set_label("Waiting for HDMI video" if device else "Waiting for the 4K X bridge")
-        self.record.set_sensitive(not self.stop_pending and (receiving or self.recording is not None))
+        self.record.set_sensitive(
+            not self.stop_pending and not self.control_pending and (receiving or self.recording is not None)
+        )
         return GLib.SOURCE_CONTINUE
 
     def toggle_record(self, _button):

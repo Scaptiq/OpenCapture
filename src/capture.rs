@@ -503,6 +503,7 @@ pub fn build_v4l2_output_format(
 pub(crate) mod platform {
     use super::*;
     use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
 
     unsafe extern "C" {
         fn ioctl(fd: c_int, request: std::os::raw::c_ulong, ...) -> c_int;
@@ -541,8 +542,14 @@ pub(crate) mod platform {
         format: CaptureFormat,
         sizeimage: u32,
         interval_100ns: u32,
+        nonblocking: bool,
     ) -> io::Result<std::fs::File> {
-        let file = OpenOptions::new().read(true).write(true).open(path)?;
+        let flags = if nonblocking { libc::O_NONBLOCK } else { 0 };
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(flags)
+            .open(path)?;
         let mut fmt_buf = build_v4l2_output_format(width, height, format, sizeimage);
         let rc = unsafe { ioctl(file.as_raw_fd(), VIDIOC_S_FMT, fmt_buf.as_mut_ptr()) };
         if rc < 0 {
@@ -575,6 +582,7 @@ pub(crate) mod platform {
         _format: CaptureFormat,
         _sizeimage: u32,
         _interval_100ns: u32,
+        _nonblocking: bool,
     ) -> io::Result<std::fs::File> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -939,6 +947,13 @@ struct WorkerStats {
 
 /// Run high-throughput Bulk USB capture on the Elgato 4K X.
 pub fn run_capture(opts: &CaptureOptions) -> Result<(), Box<dyn std::error::Error>> {
+    run_capture_with_preview(opts, None)
+}
+
+pub(crate) fn run_capture_with_preview(
+    opts: &CaptureOptions,
+    preview: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
     if opts.urb_count == 0 || opts.urb_size < 16 * 1024 {
         return Err("URB count must be >= 1 and URB size >= 16384 bytes".into());
     }
@@ -958,6 +973,13 @@ pub fn run_capture(opts: &CaptureOptions) -> Result<(), Box<dyn std::error::Erro
         mode.max_frame_bytes.max(4 * 1024 * 1024)
     };
     let sizeimage = expected_bytes.unwrap_or(fallback_frame_bytes as usize) as u32;
+    let mut preview_writer = preview.and_then(|dev| {
+        platform::open_v4l2_output(
+            dev, opts.width, opts.height, opts.format, sizeimage, interval, true,
+        )
+        .map_err(|err| eprintln!("Desktop video output unavailable on {dev}: {err}"))
+        .ok()
+    });
 
     let mut raw_writer: Option<Box<dyn Write + Send>> = match &opts.output {
         CaptureOutput::Benchmark => None,
@@ -969,6 +991,7 @@ pub fn run_capture(opts: &CaptureOptions) -> Result<(), Box<dyn std::error::Erro
                 opts.format,
                 sizeimage,
                 interval,
+                false,
             )?;
             Some(Box::new(file))
         }
@@ -1038,6 +1061,16 @@ pub fn run_capture(opts: &CaptureOptions) -> Result<(), Box<dyn std::error::Erro
                             && let Err(err) = writer.write_all(frame)
                         {
                             io_err = Some(err);
+                        }
+                        if let Some(writer) = preview_writer.as_mut() {
+                            match writer.write(frame) {
+                                Ok(size) if size == frame.len() => {}
+                                Err(err) if matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
+                                result => {
+                                    eprintln!("Desktop video output stopped: {result:?}");
+                                    preview_writer = None;
+                                }
+                            }
                         }
                     });
                     let _ = free_tx.try_send(buf);

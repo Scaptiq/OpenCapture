@@ -1,0 +1,43 @@
+#!/usr/bin/bash
+set -euo pipefail
+
+if [[ $EUID != 0 ]]; then
+    printf 'Administrator access is required.\n' >&2
+    exit 1
+fi
+
+case "$#:${1-}:${2-}" in
+    1:restart:) ;;
+    2:hdmi-range:auto|2:hdmi-range:expand|2:hdmi-range:shrink) ;;
+    2:edid-source:display|2:edid-source:merged|2:edid-source:internal) ;;
+    2:hdr-map:on|2:hdr-map:off) ;;
+    2:usb-speed:5g|2:usb-speed:10g) ;;
+    *) printf 'Unsupported capture setting.\n' >&2; exit 2 ;;
+esac
+
+exec 9>/run/opencapture-control.lock
+if ! /usr/bin/flock -n 9; then
+    printf 'Another capture setting is being applied.\n' >&2
+    exit 1
+fi
+
+service=elgato4k-capture.service
+if [[ $1 == restart ]]; then
+    exec /usr/bin/systemctl restart "$service"
+fi
+
+restore_bridge() {
+    local result=$?
+    trap - EXIT
+    if ! /usr/bin/systemctl start "$service"; then
+        printf 'The capture bridge could not restart.\n' >&2
+        exit 1
+    fi
+    exit "$result"
+}
+
+trap restore_bridge EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+/usr/bin/systemctl stop "$service"
+/usr/bin/timeout --kill-after=2s 15s /usr/bin/elgato4k-linux "--$1" "$2"

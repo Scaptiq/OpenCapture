@@ -1,1 +1,2 @@
 SUBSYSTEM=="video4linux", ATTR{name}=="Elgato 4K X (Bridge)", TAG+="uaccess"
+SUBSYSTEM=="video4linux", ATTR{name}=="OpenCapture Preview", TAG+="uaccess"

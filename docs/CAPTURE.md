@@ -89,10 +89,14 @@ This sets up:
 - `/etc/modprobe.d/elgato4k.conf` (`options uvcvideo nodrop=0` and `options v4l2loopback video_nr=10 card_label="Elgato 4K X (Bridge)" exclusive_caps=1`)
 - `/etc/modules-load.d/elgato4k.conf` (`v4l2loopback` loaded on boot)
 - `/etc/udev/rules.d/99-elgato4k.rules` (non-root USB permissions + hotplug trigger)
-- `/etc/elgato4k/capture.conf` (`FORMAT=auto`, `SIZE=auto`, `FPS=auto` — picks `4K60 NV12` on bare-metal 10Gbps, `1440p60 NV12` in 10Gbps VMs, `1080p60 NV12` on 5Gbps)
+- `/etc/elgato4k/capture.conf` (`FORMAT=auto`, `SIZE=auto`, `FPS=auto` prefers YU12 at 4K60 on native 10Gbps, 1440p60 in 10Gbps VMs, and 1080p60 at 5Gbps)
 - `/etc/systemd/system/elgato4k-capture.service` (auto-starts `elgato4k-linux --daemon`, reconnects automatically across unplug/replug)
 
 In OBS Studio, select **Video Capture Device (V4L2)** -> **Elgato 4K X (Bridge)** (`/dev/video10`). To override the resolution/format (for example `4K120 MJPG`), edit `/etc/elgato4k/capture.conf` and run `sudo systemctl restart elgato4k-capture`. Remove everything anytime with `sudo elgato4k-linux --uninstall`.
+
+If OBS cannot open a bridge configured for NV12, choose **YU12** (planar YUV
+4:2:0) in the source properties when available. Some libv4l2 builds expose
+emulated formats for an NV12-only loopback device and select RGB by default.
 
 ### Manual `--capture` CLI usage
 

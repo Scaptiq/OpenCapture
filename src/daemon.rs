@@ -20,7 +20,7 @@ use rusb::Context;
 
 use crate::capture::{
     CaptureFormat, CaptureOptions, CaptureOutput, DEFAULT_URB_COUNT, DEFAULT_URB_SIZE,
-    UvcVideoMode, find_4kx_video_stream, platform, run_capture, select_mode,
+    UvcVideoMode, find_4kx_video_stream, platform, run_capture_with_preview, select_mode,
 };
 use crate::diagnostics::{detect_hypervisor, read_4kx_link_speed_mbps};
 use crate::error::ElgatoError;
@@ -31,6 +31,7 @@ pub const DEFAULT_CONFIG_PATH: &str = "/etc/elgato4k/capture.conf";
 pub const DEFAULT_V4L2_NODE: &str = "/dev/video10";
 /// Human-readable label configured for `v4l2loopback` so OBS clearly distinguishes it.
 pub const BRIDGE_CARD_LABEL: &str = "Elgato 4K X (Bridge)";
+const PREVIEW_CARD_LABEL: &str = "OpenCapture Preview";
 
 const INSTALL_BIN_PATH: &str = "/usr/local/bin/elgato4k-linux";
 const SERVICE_NAME: &str = "elgato4k-capture.service";
@@ -202,6 +203,15 @@ pub fn parse_size_pair(value: &str) -> Result<(u16, u16), String> {
 /// Locate a virtual `v4l2loopback` device node under `dev_root` matching our bridge label,
 /// avoiding physical USB `uvcvideo` nodes.
 pub fn find_loopback_device(sys_root: &Path, dev_root: &Path) -> Option<String> {
+    find_labeled_loopback(sys_root, dev_root, BRIDGE_CARD_LABEL, Some("video10"))
+}
+
+fn find_labeled_loopback(
+    sys_root: &Path,
+    dev_root: &Path,
+    expected_label: &str,
+    fallback: Option<&str>,
+) -> Option<String> {
     let class_dir = sys_root.join("class/video4linux");
     let mut entries: Vec<_> = fs::read_dir(&class_dir).ok()?.flatten().collect();
     entries.sort_by_key(|e| e.file_name());
@@ -236,10 +246,14 @@ pub fn find_loopback_device(sys_root: &Path, dev_root: &Path) -> Option<String> 
             .trim()
             .to_string();
 
-        if label == BRIDGE_CARD_LABEL || label.contains("Elgato 4K X") {
+        if label == expected_label {
             return Some(dev_path.to_string_lossy().into_owned());
         }
-        if fallback_virtual.is_none() && node_name == "video10" && dev_path.exists() {
+        if fallback_virtual.is_none()
+            && fallback == Some(node_name.as_str())
+            && dev_path.exists()
+            && label != PREVIEW_CARD_LABEL
+        {
             fallback_virtual = Some(dev_path.to_string_lossy().into_owned());
         }
     }
@@ -260,19 +274,25 @@ pub fn choose_best_mode(
     let is_10g = speed_mbps.unwrap_or(10000) >= 10000;
     let candidates: &[(CaptureFormat, u16, u16, u32)] = if is_10g && !is_vm {
         &[
+            (CaptureFormat::Yu12, 3840, 2160, 60),
             (CaptureFormat::Nv12, 3840, 2160, 60),
+            (CaptureFormat::Yu12, 2560, 1440, 60),
             (CaptureFormat::Nv12, 2560, 1440, 60),
             (CaptureFormat::Mjpg, 3840, 2160, 60),
+            (CaptureFormat::Yu12, 1920, 1080, 60),
             (CaptureFormat::Nv12, 1920, 1080, 60),
         ]
     } else if is_10g && is_vm {
         &[
+            (CaptureFormat::Yu12, 2560, 1440, 60),
             (CaptureFormat::Nv12, 2560, 1440, 60),
             (CaptureFormat::Mjpg, 3840, 2160, 60),
+            (CaptureFormat::Yu12, 1920, 1080, 60),
             (CaptureFormat::Nv12, 1920, 1080, 60),
         ]
     } else {
         &[
+            (CaptureFormat::Yu12, 1920, 1080, 60),
             (CaptureFormat::Nv12, 1920, 1080, 60),
             (CaptureFormat::Mjpg, 3840, 2160, 60),
             (CaptureFormat::Mjpg, 1920, 1080, 60),
@@ -298,9 +318,10 @@ pub fn choose_best_mode(
         .collect();
     matching.sort_by_key(|m| {
         let fmt_rank = match m.format {
-            CaptureFormat::Nv12 => 3u8,
+            CaptureFormat::Yu12 => 4u8,
+            CaptureFormat::Nv12 => 3,
             CaptureFormat::Mjpg => 2,
-            CaptureFormat::Yuyv | CaptureFormat::Yu12 => 1,
+            CaptureFormat::Yuyv => 1,
             _ => 0,
         };
         (
@@ -465,7 +486,7 @@ pub fn run_daemon(
             width,
             height,
             fps,
-            output: CaptureOutput::V4l2Loopback(v4l2_dev),
+            output: CaptureOutput::V4l2Loopback(v4l2_dev.clone()),
             duration: None,
             max_frames: None,
             urb_count: cfg.urb_count,
@@ -473,7 +494,9 @@ pub fn run_daemon(
             quiet: true,
         };
 
-        match run_capture(&opts) {
+        let preview = find_labeled_loopback(sys_root, Path::new("/dev"), PREVIEW_CARD_LABEL, None)
+            .filter(|device| device != &v4l2_dev);
+        match run_capture_with_preview(&opts, preview.as_deref()) {
             Ok(()) => {
                 if platform::stop_requested() {
                     break;
@@ -502,9 +525,9 @@ fn default_capture_conf_contents() -> String {
     format!(
         "# Elgato 4K X Plug-and-Play Capture Bridge Configuration\n\
          # Values of 'auto' automatically pick the best mode for the USB link:\n\
-         #   - 10Gbps bare-metal Linux : 3840x2160 @ 60 NV12\n\
-         #   - 10Gbps hypervisor VM    : 2560x1440 @ 60 NV12\n\
-         #   - 5Gbps link              : 1920x1080 @ 60 NV12\n\
+         #   - 10Gbps bare-metal Linux : 3840x2160 @ 60 YU12\n\
+         #   - 10Gbps hypervisor VM    : 2560x1440 @ 60 YU12\n\
+         #   - 5Gbps link              : 1920x1080 @ 60 YU12\n\
          # Override explicitly if needed (then run: sudo systemctl restart {SERVICE_NAME}):\n\
          #   FORMAT=mjpg\n\
          #   SIZE=3840x2160\n\
@@ -798,6 +821,23 @@ mod tests {
             choose_best_mode(&modes, Some(CaptureFormat::Mjpg), None, Some(120), Some(10000), true)
                 .unwrap(),
             (CaptureFormat::Mjpg, 3840, 2160, 120)
+        );
+    }
+
+    #[test]
+    fn bridge_prefers_obs_compatible_planar_yuv_at_the_same_resolution() {
+        let modes = [
+            mode(CaptureFormat::Nv12, 2560, 1440, &[60]),
+            mode(CaptureFormat::Yu12, 2560, 1440, &[60]),
+        ];
+        assert_eq!(
+            choose_best_mode(&modes, None, None, None, Some(10000), true).unwrap(),
+            (CaptureFormat::Yu12, 2560, 1440, 60)
+        );
+        assert_eq!(
+            choose_best_mode(&modes, Some(CaptureFormat::Nv12), None, None, Some(10000), true)
+                .unwrap(),
+            (CaptureFormat::Nv12, 2560, 1440, 60)
         );
     }
 

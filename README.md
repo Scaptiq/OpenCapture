@@ -8,8 +8,13 @@ The current build provides a Rust capture engine, hardware controls for the Elga
 
 The [Arch/CachyOS package recipe](packaging/arch/PKGBUILD) adds OpenCapture to
 the application menu and enables the bridge at boot. It requires the headers
-that match the running kernel so DKMS can build the loopback module. The package
-recipe is for development while the graphical installation flow is being tested.
+that match the running kernel so DKMS can build the loopback module. In CachyOS,
+install the matching kernel headers using a graphical package manager. In
+Octopi, choose **File → Install local package** and select
+`opencapture-*.pkg.tar.zst`. Confirm the transaction and launch OpenCapture
+from the application menu. If you already had the bridge running before the
+upgrade, reboot once to load the new preview device. Device settings use the
+desktop administrator prompt.
 
 ## Desktop roadmap
 
@@ -30,8 +35,9 @@ prompt. Keep ordinary preview and recording unprivileged.
 3. **Configure.** Bring the existing card controls into a device panel. Keep settings that interrupt capture, such as a USB mode change, behind a clear confirmation.
 4. **Expand.** Verify high frame rate and HDR modes independently, then add hardware encoding and packaging for more Linux distributions.
 
-The bridge service owns the physical video stream. The desktop app will read
-the same loopback video as OBS and use the card's audio input. Launching the app,
+The bridge service owns the physical video stream. It sends copies of the video
+to **Elgato 4K X (Bridge)** for OBS and **OpenCapture Preview** for the
+desktop app, which also uses the card's audio input. Launching the app,
 opening its preview, or starting its recording must preserve the active bridge
 mode. A device change that requires restarting capture must be explicit.
 
