@@ -49,7 +49,9 @@ build() {
 
 package() {
     local project="$startdir/../.."
-    install -Dm755 "$srcdir/target/release/elgato4k-linux" "$pkgdir/usr/bin/elgato4k-linux"
+    install -Dm755 "$srcdir/target/release/opencapture-bridge" "$pkgdir/usr/bin/opencapture-bridge"
+    # Existing custom service overrides may still point to the former binary name.
+    ln -s opencapture-bridge "$pkgdir/usr/bin/elgato4k-linux"
     install -Dm755 "$project/desktop/opencapture" "$pkgdir/usr/bin/opencapture"
     local module
     for module in opencapture.py workspace.py recordings.py snapshot.py hdr.py hdr_obs.py vmnet_ingress.py; do
@@ -67,6 +69,7 @@ package() {
     install -Dm644 "$startdir/opencapture-loopback.conf" "$pkgdir/usr/lib/modprobe.d/opencapture-loopback.conf"
     install -Dm644 "$startdir/70-opencapture.rules" "$pkgdir/usr/lib/udev/rules.d/70-opencapture.rules"
     install -Dm644 "$project/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    install -Dm644 "$project/NOTICE.md" "$pkgdir/usr/share/licenses/$pkgname/NOTICE.md"
     install -Dm755 "$srcdir/opencapture-hdr.so" \
         "$pkgdir/usr/lib/obs-modules/plugins/opencapture-hdr.so"
     install -d "$pkgdir/usr/share/obs/obs-modules/plugins/opencapture-hdr"

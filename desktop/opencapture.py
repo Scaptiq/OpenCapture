@@ -32,6 +32,7 @@ LEGACY_4K_X_AUDIO_PREFIX = "alsa_input.usb-Elgato_Elgato_4K_X"
 BRIDGE_LABEL = "OpenCapture Preview"
 OBS_LABEL = "Elgato 4K X (Bridge)"
 OBS_HDR_PLUGIN = Path("/usr/lib/obs-modules/plugins/opencapture-hdr.so")
+OBS_HDR_LABEL = "OpenCapture OBS HDR"
 HDR_CONVERSION_LABEL = "OpenCapture HDR Conversion"
 BRIDGE_SERVICE = "elgato4k-capture.service"
 HDR_OBS_SERVICE = "opencapture-hdr-obs.service"
@@ -273,6 +274,7 @@ def obs_diagnostics(kernel, systemd_output, module_path):
     for description, label in (
         ("Packaged OBS source", OBS_LABEL), ("Desktop preview", BRIDGE_LABEL),
         ("HDR conversion input", HDR_CONVERSION_LABEL), ("Tone-mapped desktop preview", SDR_PREVIEW_LABEL),
+        ("Native HDR10 OBS output", OBS_HDR_LABEL),
     ):
         device = loopback_device(label)
         if not device:
@@ -755,7 +757,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
                 ("systemd", ["/usr/bin/systemctl", "show", BRIDGE_SERVICE, HDR_OBS_SERVICE,
                               "--property=Id,LoadState,ActiveState,SubState,Result,UnitFileState"]),
                 ("module", ["/usr/bin/modinfo", "-k", kernel, "-F", "filename", "v4l2loopback"]),
-                ("usb", ["/usr/bin/elgato4k-linux", "--capture-modes"]),
+                ("usb", ["/usr/bin/opencapture-bridge", "--capture-modes"]),
             ):
                 read_output(command, lambda output, error, name=name: report(name, output, error))
 

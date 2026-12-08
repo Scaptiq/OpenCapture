@@ -53,21 +53,21 @@ sudo pacman -S libusb
 cargo build --release
 
 # Install system-wide and enable automatic plug-and-play capture bridge (4K X)
-sudo cp target/release/elgato4k-linux /usr/local/bin/
-sudo elgato4k-linux --install
+sudo cp target/release/opencapture-bridge /usr/local/bin/
+sudo opencapture-bridge --install
 ```
 
-> `--install` configures `udev`, `uvcvideo nodrop=0`, `v4l2loopback` (`/dev/video10` labeled `Elgato 4K X (Bridge)`), `/etc/elgato4k/capture.conf`, and `elgato4k-capture.service` so OBS works automatically on boot and hotplug (requires `v4l2loopback-dkms` installed). Remove with `sudo elgato4k-linux --uninstall`.
+> `--install` configures `udev`, `uvcvideo nodrop=0`, `v4l2loopback` (`/dev/video10` labeled `Elgato 4K X (Bridge)`), `/etc/elgato4k/capture.conf`, and `elgato4k-capture.service` so OBS works automatically on boot and hotplug (requires `v4l2loopback-dkms` installed). Remove with `sudo opencapture-bridge --uninstall`.
 
 ### Full-bandwidth 4K X capture
 
-Start with `elgato4k-linux --diagnose` on the Linux capture host. This reads
+Start with `opencapture-bridge --diagnose` on the Linux capture host. This reads
 negotiated USB speed from sysfs and lists V4L2 formats (with `v4l-utils` installed),
 without detaching the video driver. A product ID alone does not prove link speed.
 
 For full bandwidth, use a 10Gbps port/cable and a kernel containing the upstream
 `USB_QUIRK_NO_BOS` fix for `0fd9:009b` (commit `2740ac33c87b`). Then close capture
-applications and run `sudo elgato4k-linux --usb-speed 10g` as a separate command.
+applications and run `sudo opencapture-bridge --usb-speed 10g` as a separate command.
 After re-enumeration, run `--diagnose` again and check for `10000 Mbps`.
 
 **Correction:** the previously recommended `usbcore.quirks=0fd9:009b:o` does not
@@ -86,41 +86,41 @@ bottleneck and can bridge directly into `v4l2loopback` for OBS).
 
 ```bash
 # Enable HDR tone mapping
-sudo elgato4k-linux --hdr-map on
+sudo opencapture-bridge --hdr-map on
 
 # Set HDMI color range to Full (expand limited range)
-sudo elgato4k-linux --hdmi-range expand
+sudo opencapture-bridge --hdmi-range expand
 
 # Set EDID source to passthrough display
-sudo elgato4k-linux --edid-source display
+sudo opencapture-bridge --edid-source display
 
 # Enable custom EDID preset (4K X only)
-sudo elgato4k-linux --device 4k-x --custom-edid on
+sudo opencapture-bridge --device 4k-x --custom-edid on
 
 # Switch USB speed to 10Gbps (4K X only)
-sudo elgato4k-linux --device 4k-x --usb-speed 10g
+sudo opencapture-bridge --device 4k-x --usb-speed 10g
 
 # Switch audio input to analog (4K S only)
-sudo elgato4k-linux --device 4k-s --audio-input analog
+sudo opencapture-bridge --device 4k-s --audio-input analog
 
 # Enable video scaler (4K S only)
-sudo elgato4k-linux --video-scaler on
+sudo opencapture-bridge --video-scaler on
 
 # Combine multiple settings
-sudo elgato4k-linux --hdr-map on --hdmi-range expand --edid-source display
+sudo opencapture-bridge --hdr-map on --hdmi-range expand --edid-source display
 
 # Read current device settings
-sudo elgato4k-linux --status
+sudo opencapture-bridge --status
 
 # Read firmware version
-sudo elgato4k-linux --device 4k-s --firmware-version
+sudo opencapture-bridge --device 4k-s --firmware-version
 
 # Benchmark high-throughput bulk capture (bypasses uvcvideo 5x16 KiB URB limit)
-sudo elgato4k-linux --capture --format nv12 --size 3840x2160 --fps 60 --duration 5
+sudo opencapture-bridge --capture --format nv12 --size 3840x2160 --fps 60 --duration 5
 
 # Bridge full-bandwidth capture into v4l2loopback for OBS Studio
 sudo modprobe v4l2loopback video_nr=10 card_label="Elgato 4K X (Bridge)" exclusive_caps=1
-sudo elgato4k-linux --capture --format nv12 --size 2560x1440 --fps 60 --v4l2-out /dev/video10
+sudo opencapture-bridge --capture --format nv12 --size 2560x1440 --fps 60 --v4l2-out /dev/video10
 ```
 
 ### Command Reference
@@ -261,31 +261,31 @@ See [LOW_CONFIDENCE_COMMANDS.md](LOW_CONFIDENCE_COMMANDS.md) for a full list of 
 
 ### Fix Washed Out Colors (PS5/Xbox)
 ```bash
-sudo elgato4k-linux --hdmi-range expand
+sudo opencapture-bridge --hdmi-range expand
 ```
 Game consoles often output Limited range, but displays expect Full range.
 
 ### Enable HDR Capture with Tone Mapping
 ```bash
-sudo elgato4k-linux --hdr-map on --hdmi-range auto
+sudo opencapture-bridge --hdr-map on --hdmi-range auto
 ```
 Converts HDR input to SDR for display/recording.
 
 ### Passthrough Display Capabilities
 ```bash
-sudo elgato4k-linux --edid-source display
+sudo opencapture-bridge --edid-source display
 ```
 Lets source device see your display's actual capabilities.
 
 ### Use Analog Audio Input (4K S)
 ```bash
-sudo elgato4k-linux --audio-input analog
+sudo opencapture-bridge --audio-input analog
 ```
 Switch to the analog/line-in audio input instead of HDMI embedded audio.
 
 ### Switch to 10Gbps for Maximum Throughput
 ```bash
-sudo elgato4k-linux --usb-speed 10g
+sudo opencapture-bridge --usb-speed 10g
 ```
 Enables 10Gbps SuperSpeed+ mode for higher bandwidth capture. Requires a USB 3.2 Gen 2 port and requires a kernel that can enumerate the card at 10Gbps (see installation section).
 
@@ -314,7 +314,7 @@ lsusb | grep 0fd9
 ### Permission denied
 ```bash
 # Run with sudo
-sudo elgato4k-linux --hdr-map on
+sudo opencapture-bridge --hdr-map on
 
 # Or set up udev rules (see "Running without sudo" section)
 ```
@@ -328,7 +328,7 @@ sudo elgato4k-linux --hdr-map on
 The tool briefly detaches the kernel driver to send commands, which may cause a momentary interruption in video capture software. The driver is immediately reattached after commands are sent.
 
 ### 10Gbps mode not working
-- Run `elgato4k-linux --diagnose` on the capture host.
+- Run `opencapture-bridge --diagnose` on the capture host.
 - Check the negotiated speed, a 10Gbps-capable port/cable, and kernel USB logs.
 - Use a kernel containing the `USB_QUIRK_NO_BOS` fix for the 4K X.
 - Follow [the capture guide](CAPTURE.md); switching to 5Gbps reduces available modes.

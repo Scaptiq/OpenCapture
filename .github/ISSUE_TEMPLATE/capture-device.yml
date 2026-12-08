@@ -1,0 +1,42 @@
+name: Capture device report
+description: Request support for a capture device or share a Linux compatibility result.
+title: "[Capture device] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Capture cards from any manufacturer are welcome. A report is useful even when testing is incomplete.
+        If OpenCapture sees the card, start with **Diagnostics → Copy diagnostics**.
+        Review anything you share and remove serial numbers, usernames, hostnames, and private paths.
+  - type: input
+    id: device
+    attributes:
+      label: Manufacturer and model
+      description: Include the hardware revision or USB vendor and product IDs if you know them.
+    validations:
+      required: true
+  - type: textarea
+    id: linux-setup
+    attributes:
+      label: Linux and capture setup
+      description: Include your distribution, kernel version if known, capture app and version, and whether testing was on physical hardware or in a VM. Mention the HDMI source and USB connection if known.
+    validations:
+      required: true
+  - type: textarea
+    id: desired-and-observed
+    attributes:
+      label: Desired behavior and what you observed
+      description: Describe the feature you need or the behavior you tested. Say which steps you took, what happened, and whether HDMI audio worked.
+    validations:
+      required: true
+  - type: textarea
+    id: modes-tested
+    attributes:
+      label: Capture modes tested
+      description: For each mode, give the resolution, frame rate, pixel format if known, and outcome. List HDMI passthrough separately. For HDR, describe how you verified the input or recording. You can leave this blank if no mode was tested.
+      placeholder: 1920×1080 at 60 fps, MJPEG, steady video and HDMI stereo in OBS
+  - type: textarea
+    id: device-evidence
+    attributes:
+      label: Advertised modes and diagnostic evidence
+      description: Paste relevant excerpts from OpenCapture diagnostics, Linux video capabilities, or a recording probe. Clearly identify which modes are only listed by the device.

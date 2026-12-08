@@ -46,7 +46,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "elgato4k-linux"
+name = "opencapture-bridge"
 version = "0.2.5"
 dependencies = [
  "libc",

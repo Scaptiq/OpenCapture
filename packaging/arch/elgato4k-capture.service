@@ -9,7 +9,7 @@ ExecStartPre=/usr/bin/modprobe v4l2loopback
 EnvironmentFile=-/etc/opencapture/bridge-mode.conf
 Environment=OPENCAPTURE_HDR_OBS=1
 Environment=OPENCAPTURE_PRESET_FALLBACK=1
-ExecStart=/usr/bin/elgato4k-linux --daemon $OPENCAPTURE_MODE
+ExecStart=/usr/bin/opencapture-bridge --daemon $OPENCAPTURE_MODE
 Restart=always
 RestartSec=2
 

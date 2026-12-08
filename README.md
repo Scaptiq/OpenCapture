@@ -7,12 +7,14 @@
   <a href="https://github.com/Scaptiq/OpenCapture/releases">Download OpenCapture</a> ·
   <a href="#install-on-arch-or-cachyos">Install</a> ·
   <a href="#use-with-obs">Use with OBS</a> ·
-  <a href="#capture-in-hdr10">HDR10</a>
+  <a href="#capture-in-hdr10">HDR10</a> ·
+  <a href="#contribute-device-support">Contribute</a>
 </p>
 
-OpenCapture is a Linux desktop app for the Elgato 4K X. Preview your HDMI input,
-monitor its audio, record locally, and change capture settings from one window.
-The system bridge starts at boot so OBS can receive video with OpenCapture closed.
+OpenCapture is an open-source capture studio for Linux. Preview HDMI, monitor
+stereo audio, and record SDR or HDR10 from one desktop app. The 4K X is the first
+supported capture card. Its system bridge starts at boot so OBS can receive
+video with OpenCapture closed.
 
 ## What you can do
 
@@ -78,7 +80,7 @@ For native HDR10 video in the Arch or CachyOS package of OBS Studio 33 or later:
    saved preset when you close the app.
 2. Restart OBS after installing OpenCapture and add **OpenCapture HDR10** in
    **Sources**. This source uses the HDR10 resolution and frame rate from the
-   bridge.
+   bridge. To use it in another scene, add the existing source.
 3. In **Settings → Advanced → Video**, select **P010**, **Rec. 2100 (PQ)** and
    **Limited**. Set the intended output resolution and frame rate in
    **Settings → Video**, and select a 10-bit HEVC or AV1 recording encoder.
@@ -136,9 +138,9 @@ For the capture card's own HDR-to-SDR conversion, use an SDR preset and set
 
 ## Supported hardware and testing
 
-The desktop and OBS bridge target the Elgato 4K X. The inherited CLI also
-includes device controls for the 4K S.
-[Device and CLI reference](docs/CLI.md)
+See [capture devices](docs/CAPTURE_DEVICES.md) for documented hardware and
+verification criteria. The desktop and OBS bridge currently use the 4K X
+backend. The bridge CLI also includes device controls for the 4K S.
 
 CachyOS testing has covered graphical installation, SDR and HDR10 recording
 with test signals, HDMI audio recovery with a test source, and independent
@@ -147,14 +149,21 @@ Radeon HEVC Main 10 throughput, and physical 4K X reconnect with a PS5
 remain to be verified. VMware USB passthrough is disabled in our test VM
 following Windows host crashes in its USB driver.
 
+## Contribute device support
+
+OpenCapture is building a standard Linux V4L2/UVC input path for cards across
+manufacturers. Share your card's model, what Linux can open, and the modes you
+tested. Reports from OBS or other Linux capture apps are welcome.
+
+- [Report a capture device](https://github.com/Scaptiq/OpenCapture/issues/new?template=capture-device.yml)
+- [Contribution guide](CONTRIBUTING.md)
+
 ## Development
 
 - [Capture engine, formats, and troubleshooting](docs/CAPTURE.md)
-- [Command-line reference and upstream acknowledgments](docs/CLI.md)
+- [Bridge command-line reference](docs/CLI.md)
 - [Arch package recipe](packaging/arch/PKGBUILD)
 - [Development builds](https://github.com/Scaptiq/OpenCapture/actions/workflows/release.yml)
 
-OpenCapture builds on [13bm/elgato4k-linux](https://github.com/13bm/elgato4k-linux)
-and retains its Git history and [GPL-3.0-or-later license](LICENSE).
-OpenCapture is an independent community project. Elgato and Corsair are
-trademarks of their respective owners.
+OpenCapture is an independent community project.
+[License](LICENSE) · [Credits and third-party notices](NOTICE.md)

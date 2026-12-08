@@ -1,4 +1,4 @@
-//! Custom error types for the elgato4k-linux tool.
+//! Custom error types for the OpenCapture bridge.
 //!
 //! Provides structured errors instead of `Box<dyn Error>`, so callers can
 //! programmatically distinguish between device-not-found, USB transport

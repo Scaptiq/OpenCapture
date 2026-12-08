@@ -1,9 +1,9 @@
 [package]
-name = "elgato4k-linux"
+name = "opencapture-bridge"
 version = "0.2.5"
 edition = "2024"
 rust-version = "1.85"
-description = "USB control tool and library for Elgato 4K X (UVC) and 4K S (HID) capture cards on Linux"
+description = "OpenCapture Linux capture bridge and device control backend"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/Scaptiq/OpenCapture"
 keywords = ["elgato", "capture-card", "usb", "uvc", "hid"]

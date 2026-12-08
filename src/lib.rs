@@ -6,7 +6,7 @@
 //! # Quick Start
 //!
 //! ```no_run
-//! use elgato4k_linux::{ElgatoDevice, HdrToneMapping, EdidSource};
+//! use opencapture_bridge::{ElgatoDevice, HdrToneMapping, EdidSource};
 //!
 //! let device = ElgatoDevice::open()?;
 //! device.set_hdr_mapping(HdrToneMapping::On)?;

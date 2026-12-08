@@ -8,7 +8,7 @@
 
 OBS_DECLARE_MODULE()
 
-#define HDR_LABEL "OpenCapture HDR Conversion"
+#define HDR_LABEL "OpenCapture OBS HDR"
 #define VIRTUAL_VIDEO "/sys/devices/virtual/video4linux"
 #define PULL_TIMEOUT (100 * GST_MSECOND)
 #define SIGNAL_TIMEOUT (3 * GST_SECOND)
@@ -297,7 +297,7 @@ bool obs_module_load(void)
 	static struct obs_source_info hdr = {
 		.id = "opencapture_hdr10",
 		.type = OBS_SOURCE_TYPE_INPUT,
-		.output_flags = OBS_SOURCE_ASYNC_VIDEO | OBS_SOURCE_CAP_DONT_SHOW_PROPERTIES,
+		.output_flags = OBS_SOURCE_ASYNC_VIDEO | OBS_SOURCE_DO_NOT_DUPLICATE | OBS_SOURCE_CAP_DONT_SHOW_PROPERTIES,
 		.get_name = source_name,
 		.create = source_create,
 		.destroy = source_destroy,

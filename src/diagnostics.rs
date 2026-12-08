@@ -351,7 +351,7 @@ fn inspect_sysfs(root: &Path) -> io::Result<Report> {
     }
     writeln!(
         report.text,
-        "\nNote: Linux uvcvideo allocates 5x16 KiB bulk URBs (80 KiB in flight) for 0fd9:009b, which bottlenecks high-bandwidth uncompressed modes. Use `sudo elgato4k-linux --capture --format nv12 --size 3840x2160 --fps 60` to benchmark or `--v4l2-out /dev/video10` with v4l2loopback.\nFor 10g enumeration hangs, use a kernel containing upstream commit 2740ac33c87b (USB_QUIRK_NO_BOS for 0fd9:009b). The boot flag usbcore.quirks=0fd9:009b:o is NOT this fix.\nSee docs/CAPTURE.md for format selection and capture verification."
+        "\nNote: Linux uvcvideo allocates 5x16 KiB bulk URBs (80 KiB in flight) for 0fd9:009b, which bottlenecks high-bandwidth uncompressed modes. Use `sudo opencapture-bridge --capture --format nv12 --size 3840x2160 --fps 60` to benchmark or `--v4l2-out /dev/video10` with v4l2loopback.\nFor 10g enumeration hangs, use a kernel containing upstream commit 2740ac33c87b (USB_QUIRK_NO_BOS for 0fd9:009b). The boot flag usbcore.quirks=0fd9:009b:o is NOT this fix.\nSee docs/CAPTURE.md for format selection and capture verification."
     )
     .unwrap();
     report.video_nodes.sort();

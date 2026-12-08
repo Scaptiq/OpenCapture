@@ -1150,15 +1150,20 @@ pub(crate) struct CaptureProgress {
     pub usb_errors: u64,
 }
 
-/// Run high-throughput Bulk USB capture on the Elgato 4K X.
-pub fn run_capture(opts: &CaptureOptions) -> Result<(), Box<dyn std::error::Error>> {
-    run_capture_with_preview(opts, None, false, None, None)
+pub(crate) struct CaptureMirror {
+    pub device: String,
+    pub name: &'static str,
+    pub required: bool,
 }
 
-pub(crate) fn run_capture_with_preview(
+/// Run high-throughput Bulk USB capture on the Elgato 4K X.
+pub fn run_capture(opts: &CaptureOptions) -> Result<(), Box<dyn std::error::Error>> {
+    run_capture_with_outputs(opts, Vec::new(), None, None)
+}
+
+pub(crate) fn run_capture_with_outputs(
     opts: &CaptureOptions,
-    preview: Option<&str>,
-    require_preview: bool,
+    mirrors: Vec<CaptureMirror>,
     stream: Option<VideoStreamInfo>,
     mut progress: Option<&mut dyn FnMut(CaptureProgress)>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -1185,21 +1190,25 @@ pub(crate) fn run_capture_with_preview(
         mode.max_frame_bytes.max(4 * 1024 * 1024)
     };
     let sizeimage = expected_bytes.unwrap_or(fallback_frame_bytes as usize) as u32;
-    let mut preview_writer = match preview {
-        Some(dev) => match platform::open_v4l2_output(
-            dev, opts.width, opts.height, opts.format, sizeimage, interval, true,
-        ) {
+    let (width, height, format) = (opts.width, opts.height, opts.format);
+    let open_mirror = move |mirror: &CaptureMirror| {
+        platform::open_v4l2_output(&mirror.device, width, height, format, sizeimage, interval, true)
+    };
+    let mirror_retry_delay = Duration::from_secs(2);
+    let mut mirror_writers = Vec::with_capacity(mirrors.len());
+    for mirror in mirrors {
+        let writer = match open_mirror(&mirror) {
             Ok(file) => Some(file),
-            Err(error) if require_preview => {
-                return Err(format!("HDR conversion output unavailable on {dev}: {error}").into());
+            Err(error) if mirror.required => {
+                return Err(format!("{} unavailable on {}: {error}", mirror.name, mirror.device).into());
             }
             Err(error) => {
-                eprintln!("Desktop video output unavailable on {dev}: {error}");
+                eprintln!("{} unavailable on {}: {error}", mirror.name, mirror.device);
                 None
             }
-        },
-        None => None,
-    };
+        };
+        mirror_writers.push((mirror, writer, Instant::now() + mirror_retry_delay));
+    }
 
     let mut raw_writer: Option<Box<dyn Write + Send>> = match &opts.output {
         CaptureOutput::Benchmark => None,
@@ -1291,16 +1300,24 @@ pub(crate) fn run_capture_with_preview(
                                 Err(err) => io_err = Some(err),
                             }
                         }
-                        if let Some(writer) = preview_writer.as_mut() {
+                        for (mirror, writer, retry_at) in &mut mirror_writers {
                             let started = Instant::now();
-                            let result = writer.write(frame);
+                            if writer.is_none() && started >= *retry_at {
+                                *writer = open_mirror(mirror).ok();
+                                *retry_at = started + mirror_retry_delay;
+                                if writer.is_some() {
+                                    eprintln!("{} resumed on {}", mirror.name, mirror.device);
+                                }
+                            }
+                            let Some(output) = writer.as_mut() else { continue };
+                            let result = output.write(frame);
                             secondary.record_write_time(started);
                             match result {
                                 Ok(size) if size == frame.len() => secondary.written += 1,
                                 Err(err) if matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {
                                     secondary.skipped += 1;
                                 }
-                                result if require_preview => {
+                                result if mirror.required => {
                                     if io_err.is_none() {
                                         io_err = Some(result.err().unwrap_or_else(|| {
                                             io::Error::new(io::ErrorKind::WriteZero, "Incomplete HDR conversion frame")
@@ -1308,8 +1325,9 @@ pub(crate) fn run_capture_with_preview(
                                     }
                                 }
                                 result => {
-                                    eprintln!("Desktop video output stopped: {result:?}");
-                                    preview_writer = None;
+                                    eprintln!("{} stopped: {result:?}", mirror.name);
+                                    *writer = None;
+                                    *retry_at = Instant::now() + mirror_retry_delay;
                                 }
                             }
                         }
@@ -1494,7 +1512,7 @@ pub(crate) fn run_capture_with_preview(
         transfer_ctx.timeouts,
     );
     eprintln!(
-        "Capture output: USB queue full {} times ({:.1} ms blocked); primary wrote {} frames ({:.1} ms total, {:.1} ms longest write); secondary wrote {} frames, skipped {} ({:.1} ms total, {:.1} ms longest write)",
+        "Capture output: USB queue full {} times ({:.1} ms blocked); primary wrote {} frames ({:.1} ms total, {:.1} ms longest write); additional outputs wrote {} frames, skipped {} ({:.1} ms total, {:.1} ms longest write)",
         transfer_ctx.queue_full,
         transfer_ctx.queue_wait.as_secs_f64() * 1000.0,
         stats.primary.written,

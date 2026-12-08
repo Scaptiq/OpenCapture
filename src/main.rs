@@ -1,12 +1,12 @@
-//! Elgato 4K X/S Controller — USB control tool for Linux.
+//! OpenCapture Bridge — USB control tool for Linux.
 //!
 //! A command-line utility for changing settings on the Elgato 4K X (UVC) and
-//! 4K S (HID) capture cards.  Run `elgato4k --help` for usage information.
+//! 4K S (HID) capture cards.  Run `opencapture-bridge --help` for usage information.
 
 use std::fmt;
 use std::process::ExitCode;
 
-use elgato4k_linux::*;
+use opencapture_bridge::*;
 
 /// Delay between consecutive setting changes to give the device time to process.
 const SETTING_APPLY_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
@@ -48,9 +48,9 @@ impl fmt::Display for CliError {
 impl std::error::Error for CliError {}
 
 fn print_usage() {
-    println!("Elgato 4K X/S Controller - USB Control Tool\n");
+    println!("OpenCapture Bridge - USB Control Tool\n");
     println!("USAGE:");
-    println!("    sudo elgato4k-linux [--device <4k-x|4k-s>] [OPTIONS]\n");
+    println!("    sudo opencapture-bridge [--device <4k-x|4k-s>] [OPTIONS]\n");
     println!("OPTIONS:");
     println!("    --device <MODEL>            Select 4k-x or 4k-s for status, firmware, or settings");
     println!("                                Place this option before the command");
@@ -97,15 +97,15 @@ fn print_usage() {
     println!("                                re-enumerate with a different PID\n");
     println!("    --help, -h                  Show this help message\n");
     println!("EXAMPLES:");
-    println!("    sudo elgato4k-linux --status");
-    println!("    sudo elgato4k-linux --firmware-version");
-    println!("    sudo elgato4k-linux --hdr-map on");
-    println!("    sudo elgato4k-linux --hdmi-range expand --hdr-map on");
-    println!("    sudo elgato4k-linux --edid-source display --hdmi-range auto");
-    println!("    sudo elgato4k-linux --device 4k-x --custom-edid on");
-    println!("    sudo elgato4k-linux --device 4k-s --audio-input analog");
-    println!("    sudo elgato4k-linux --video-scaler on     # 4K S only");
-    println!("    sudo elgato4k-linux --usb-speed 10g");
+    println!("    sudo opencapture-bridge --status");
+    println!("    sudo opencapture-bridge --firmware-version");
+    println!("    sudo opencapture-bridge --hdr-map on");
+    println!("    sudo opencapture-bridge --hdmi-range expand --hdr-map on");
+    println!("    sudo opencapture-bridge --edid-source display --hdmi-range auto");
+    println!("    sudo opencapture-bridge --device 4k-x --custom-edid on");
+    println!("    sudo opencapture-bridge --device 4k-s --audio-input analog");
+    println!("    sudo opencapture-bridge --video-scaler on     # 4K S only");
+    println!("    sudo opencapture-bridge --usb-speed 10g");
     println!("\nSUPPORTED DEVICES:");
     println!("    Elgato 4K X:");
     println!("      0fd9:009b  (10Gbps / SuperSpeed+)");
@@ -132,7 +132,7 @@ fn check_for_update() {
             .into();
 
         if let Some(latest) = agent.get(url)
-            .header("User-Agent", "elgato4k-linux")
+            .header("User-Agent", "opencapture-bridge")
             .header("Accept", "application/vnd.github.v3+json")
             .call()
             .and_then(|resp| resp.into_body().read_to_string())

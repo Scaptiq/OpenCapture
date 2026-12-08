@@ -10,13 +10,13 @@ In OpenCapture, open **Diagnostics** and select **USB modes**.
 The report includes the negotiated link and the formats, sizes, and frame
 rates from the device's cached UVC descriptors. The **Capture** tab shows
 the app's received frame rate. The same USB report is available through
-`elgato4k-linux --capture-modes`.
+`opencapture-bridge --capture-modes`.
 
 To inspect video nodes exposed by the kernel's UVC driver, install
 `v4l-utils` using your distribution's package manager, then run:
 
 ```bash
-elgato4k-linux --diagnose
+opencapture-bridge --diagnose
 uname -r
 journalctl -k -b
 ```
@@ -45,9 +45,9 @@ Connect directly to a USB 3.2 Gen 2 port with a 10Gbps-capable cable. Close capt
 software and switch modes as a standalone operation:
 
 ```bash
-sudo elgato4k-linux --usb-speed 10g
+sudo opencapture-bridge --usb-speed 10g
 # After the device disconnects and reconnects:
-elgato4k-linux --diagnose
+opencapture-bridge --diagnose
 ```
 
 Look for `10000 Mbps`, not just PID `009b`. Re-select the video device in OBS if
@@ -80,7 +80,7 @@ the manufacturer's input/capture matrix.
 
 The 4K X (`0fd9:009b`) streams over a USB 3.2 Bulk IN endpoint (`0x82`) and reports `dwMaxPayloadTransferSize = 16384`. Linux's `uvcvideo` driver allocates only 5 URB buffers of 16 KiB (`80 KiB` in flight), which chokes high-bandwidth modes (`1440p60 NV12`, `4K30/4K60 NV12`, `4K30 P010`) whenever host/controller or VM latency rises, overflowing the card's FIFO (`ERR` bit `0x40`) and wedging the endpoint.
 
-`elgato4k-linux --capture` streams directly from `EP 0x82` with large async
+`opencapture-bridge --capture` streams directly from `EP 0x82` with large async
 Bulk URBs (default `16 x 256 KiB` = `4 MiB` in flight), strips 12-byte UVC
 headers, and drops error-flagged or incomplete startup frames. In detected VMs,
 capture stops at the video endpoint and the bridge can reopen the stream.
@@ -101,7 +101,7 @@ kernel headers using your package manager, then run `--install` once:
 ```bash
 # Arch / CachyOS
 sudo pacman -S v4l2loopback-dkms linux-headers
-sudo elgato4k-linux --install
+sudo opencapture-bridge --install
 ```
 
 This sets up:
@@ -109,9 +109,9 @@ This sets up:
 - `/etc/modules-load.d/elgato4k.conf` (`v4l2loopback` loaded on boot)
 - `/etc/udev/rules.d/99-elgato4k.rules` (non-root USB permissions + hotplug trigger)
 - `/etc/elgato4k/capture.conf` (`FORMAT=auto`, `SIZE=auto`, `FPS=auto` prefers YU12 at 4K60 on native 10Gbps, 1440p60 in 10Gbps VMs, and 1080p60 at 5Gbps)
-- `/etc/systemd/system/elgato4k-capture.service` (auto-starts `elgato4k-linux --daemon`, reconnects automatically across unplug/replug)
+- `/etc/systemd/system/elgato4k-capture.service` (auto-starts `opencapture-bridge --daemon`, reconnects automatically across unplug/replug)
 
-In OBS Studio, select **Video Capture Device (V4L2)** -> **Elgato 4K X (Bridge)** (`/dev/video10`). To override the resolution/format (for example `4K120 MJPG`), edit `/etc/elgato4k/capture.conf` and run `sudo systemctl restart elgato4k-capture`. Remove everything anytime with `sudo elgato4k-linux --uninstall`.
+In OBS Studio, select **Video Capture Device (V4L2)** -> **Elgato 4K X (Bridge)** (`/dev/video10`). To override the resolution/format (for example `4K120 MJPG`), edit `/etc/elgato4k/capture.conf` and run `sudo systemctl restart elgato4k-capture`. Remove everything anytime with `sudo opencapture-bridge --uninstall`.
 
 If OBS cannot open a bridge configured for NV12, choose **YU12** (planar YUV
 4:2:0) in the source properties when available. Some libv4l2 builds expose
@@ -121,15 +121,15 @@ emulated formats for an NV12-only loopback device and select RGB by default.
 
 ```bash
 # Verify sustained bandwidth & complete frames without disk I/O
-sudo elgato4k-linux --capture --format nv12 --size 3840x2160 --fps 30 --duration 5
-sudo elgato4k-linux --capture --format mjpg --size 3840x2160 --fps 120 --duration 5
+sudo opencapture-bridge --capture --format nv12 --size 3840x2160 --fps 30 --duration 5
+sudo opencapture-bridge --capture --format mjpg --size 3840x2160 --fps 120 --duration 5
 
 # Bridge to OBS Studio via v4l2loopback
 sudo modprobe v4l2loopback video_nr=10 card_label="Elgato 4K X (Bridge)" exclusive_caps=1
-sudo elgato4k-linux --capture --format nv12 --size 2560x1440 --fps 60 --v4l2-out /dev/video10
+sudo opencapture-bridge --capture --format nv12 --size 2560x1440 --fps 60 --v4l2-out /dev/video10
 
 # Or pipe raw frames to FFmpeg / mpv
-sudo elgato4k-linux --capture --format mjpg --size 3840x2160 --fps 60 --raw-out - | ffplay -f mjpeg -
+sudo opencapture-bridge --capture --format mjpg --size 3840x2160 --fps 60 --raw-out - | ffplay -f mjpeg -
 ```
 
 ### Additional Linux driver notes

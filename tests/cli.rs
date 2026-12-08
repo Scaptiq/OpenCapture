@@ -1,4 +1,4 @@
-//! Integration tests for the `elgato4k-linux` CLI binary.
+//! Integration tests for the `opencapture-bridge` CLI binary.
 //!
 //! These tests exercise the compiled binary via `std::process::Command`.
 //! They do **not** require an Elgato device to be connected — only the
@@ -8,7 +8,7 @@ use std::process::Command;
 
 /// Helper: run the binary with the given args.
 fn run(args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_elgato4k-linux"))
+    Command::new(env!("CARGO_BIN_EXE_opencapture-bridge"))
         .args(args)
         .output()
         .expect("failed to execute binary")

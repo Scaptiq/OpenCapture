@@ -26,8 +26,9 @@ use std::time::Duration;
 use rusb::Context;
 
 use crate::capture::{
-    CaptureFormat, CaptureOptions, CaptureOutput, CaptureProgress, DEFAULT_URB_COUNT, DEFAULT_URB_SIZE,
-    UvcVideoMode, find_4kx_video_stream, platform, run_capture_with_preview, select_mode,
+    CaptureFormat, CaptureMirror, CaptureOptions, CaptureOutput, CaptureProgress, DEFAULT_URB_COUNT,
+    DEFAULT_URB_SIZE, UvcVideoMode, find_4kx_video_stream, platform, run_capture_with_outputs,
+    select_mode,
 };
 use crate::device::ElgatoDevice;
 use crate::diagnostics::{detect_hypervisor, read_4kx_link_speed_mbps};
@@ -42,8 +43,9 @@ pub const DEFAULT_V4L2_NODE: &str = "/dev/video10";
 pub const BRIDGE_CARD_LABEL: &str = "Elgato 4K X (Bridge)";
 const PREVIEW_CARD_LABEL: &str = "OpenCapture Preview";
 const HDR_CONVERSION_CARD_LABEL: &str = "OpenCapture HDR Conversion";
+const OBS_HDR_CARD_LABEL: &str = "OpenCapture OBS HDR";
 
-const INSTALL_BIN_PATH: &str = "/usr/local/bin/elgato4k-linux";
+const INSTALL_BIN_PATH: &str = "/usr/local/bin/opencapture-bridge";
 const SERVICE_NAME: &str = "elgato4k-capture.service";
 const SERVICE_PATH: &str = "/etc/systemd/system/elgato4k-capture.service";
 const UDEV_RULES_PATH: &str = "/etc/udev/rules.d/99-elgato4k.rules";
@@ -687,7 +689,7 @@ pub fn run_daemon(
         let conversion_input = convert_hdr
             .then(|| find_labeled_loopback(sys_root, Path::new("/dev"), HDR_CONVERSION_CARD_LABEL, None))
             .flatten();
-        let (output, preview) = if convert_hdr {
+        let (output, secondary) = if convert_hdr {
             // The desktop consumes the original recording signal. The separately
             // supervised conversion service consumes its own copy of the signal.
             let (Some(preview), Some(conversion)) = (preview.as_deref(), conversion_input.as_deref()) else {
@@ -700,6 +702,23 @@ pub fn run_daemon(
         } else {
             (v4l2_dev.as_str(), preview.as_deref())
         };
+        let mut mirrors = Vec::with_capacity(2);
+        if let Some(device) = secondary {
+            mirrors.push(CaptureMirror {
+                device: device.to_owned(),
+                name: if convert_hdr { "HDR conversion output" } else { "Desktop video output" },
+                required: convert_hdr,
+            });
+        }
+        if convert_hdr
+            && let Some(device) = find_labeled_loopback(sys_root, Path::new("/dev"), OBS_HDR_CARD_LABEL, None)
+        {
+            mirrors.push(CaptureMirror {
+                device,
+                name: "OBS HDR10 output",
+                required: false,
+            });
+        }
 
         if format == CaptureFormat::P010 {
             let probe = platform::probe_hdr_output(output, width, height).and_then(|()| {
@@ -753,7 +772,7 @@ pub fn run_daemon(
         }
         status.publish("opening", &mode);
         let mut report = |progress| status.report_capture(&mode, progress);
-        match run_capture_with_preview(&opts, preview, convert_hdr, Some(info), Some(&mut report)) {
+        match run_capture_with_outputs(&opts, mirrors, Some(info), Some(&mut report)) {
             Ok(()) => {
                 if platform::stop_requested() {
                     break;
@@ -837,7 +856,7 @@ fn require_root(action: &str) -> Result<(), Box<dyn std::error::Error>> {
     let out = Command::new("id").arg("-u").output()?;
     let uid = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if uid != "0" {
-        return Err(format!("{action} must be run as root (try: sudo elgato4k-linux {action})").into());
+        return Err(format!("{action} must be run as root (try: sudo opencapture-bridge {action})").into());
     }
     Ok(())
 }
@@ -859,7 +878,7 @@ fn run_cmd_checked(program: &str, args: &[&str]) -> Result<(), Box<dyn std::erro
 
 fn ensure_stable_binary() -> Result<PathBuf, Box<dyn std::error::Error>> {
     let current = std::env::current_exe()?;
-    if current == Path::new("/usr/bin/elgato4k-linux")
+    if current == Path::new("/usr/bin/opencapture-bridge")
         || current == Path::new(INSTALL_BIN_PATH)
     {
         return Ok(current);
