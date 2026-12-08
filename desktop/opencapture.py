@@ -22,7 +22,7 @@ from hdr import (
 )
 from recordings import show_recordings
 from snapshot import save_snapshot
-from workspace import CSS, build_workspace
+from workspace import CSS, PREVIEW_RATES, build_workspace
 
 Gst.init(None)
 
@@ -115,7 +115,7 @@ AUDIO_CHAIN = (
     " ! appsink name=audio_frames emit-signals=true sync=false async=false max-buffers=8 drop=true"
 )
 DISPLAY_CHAIN = (
-    " ! queue leaky=downstream max-size-buffers=2 ! videorate drop-only=true max-rate=30"
+    " ! queue leaky=downstream max-size-buffers=2 ! videorate name=display_rate drop-only=true max-rate={rate}"
     " ! videoconvertscale ! video/x-raw,width=960,height=540,pixel-aspect-ratio=1/1{format}"
     # Keep the scaled frames in system memory for virtual display drivers.
     " ! identity drop-allocation=true ! gtk4paintablesink name=screen sync=false async=false"
@@ -438,6 +438,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.container, self.quality, self.listen_level = "mkv", "balanced", 70
         self.encoder = "auto"
         self.include_hdmi_audio = True
+        self.preview_rate = PREVIEW_RATES[0]
         self.load_preferences()
 
         css = Gtk.CssProvider()
@@ -494,6 +495,9 @@ class CaptureWindow(Gtk.ApplicationWindow):
             audio = data.get("include_hdmi_audio")
             if isinstance(audio, bool):
                 self.include_hdmi_audio = audio
+            preview_rate = data.get("preview_rate")
+            if isinstance(preview_rate, int) and preview_rate in PREVIEW_RATES:
+                self.preview_rate = preview_rate
         except (OSError, ValueError):
             pass
 
@@ -506,6 +510,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
                 "folder": str(self.folder), "container": self.container, "quality": self.quality,
                 "encoder": self.encoder,
                 "include_hdmi_audio": self.include_hdmi_audio,
+                "preview_rate": self.preview_rate,
             }), encoding="utf-8")
             temporary.replace(path)
         except OSError as err:
@@ -530,6 +535,14 @@ class CaptureWindow(Gtk.ApplicationWindow):
             f"{FORMATS[self.container]} · {audio_codec}\n{video_codec}\n{quality}"
         )
         self.destination_label.set_label(str(self.folder))
+
+    def set_preview_rate(self, rate):
+        self.preview_rate = rate
+        # Adjust the display branches without rebuilding the capture pipelines.
+        for pipeline in (self.preview, self.tonemapped_preview):
+            if pipeline:
+                pipeline.get_by_name("display_rate").set_property("max-rate", rate)
+        self.save_preferences()
 
     def show_recording_settings(self, _button):
         dialog = Gtk.Window(title="Recording settings", modal=True, transient_for=self,
@@ -615,6 +628,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
             f"Preview device: {bridge_device() or 'Unavailable'}",
             f"Video mode: {self.mode or 'Waiting for frames'}",
             f"Decoded video rate: {frame_rate}",
+            f"Preview frame rate limit: {self.preview_rate} fps",
             f"Dynamic range: {'HDR10 capture' if self.hdr_input else 'SDR capture'}"
             if self.mode else "Dynamic range: Waiting for frames",
             f"HDMI audio: {self.audio or 'Unavailable'}",
@@ -1096,7 +1110,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
             VIDEO_PIPELINE + " ! video/x-raw ! tee name=video"
             " video. ! valve name=raw_screen drop-mode=forward-sticky-events"
             # Keep the source color space and bit depth for GTK's display color management.
-            + DISPLAY_CHAIN.format(format="")
+            + DISPLAY_CHAIN.format(rate=self.preview_rate, format="")
             + " video. ! queue name=record_feed leaky=downstream"
             " max-size-buffers=2 max-size-bytes=0 max-size-time=0"
             " ! appsink name=frames emit-signals=true sync=false async=false max-buffers=2 drop=true"
@@ -1206,7 +1220,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         try:
             pipeline = Gst.parse_launch(
                 "v4l2src name=input io-mode=mmap ! video/x-raw,format=I420"
-                + DISPLAY_CHAIN.format(format=",format=BGRA")
+                + DISPLAY_CHAIN.format(rate=self.preview_rate, format=",format=BGRA")
             )
             pipeline.get_by_name("input").set_property("device", device)
             self.watch(pipeline)

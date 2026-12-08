@@ -3,6 +3,9 @@
 from gi.repository import Gtk, Pango
 
 
+PREVIEW_RATES = (30, 60)
+
+
 def text(label="", style=None, wrap=False):
     widget = Gtk.Label(label=label, xalign=0, wrap=wrap)
     if style:
@@ -120,6 +123,24 @@ def build_controls(window):
     window.signal_detail = text("", "secondary", wrap=True)
     signal.append(window.status)
     signal.append(window.signal_detail)
+
+    preview_control = Gtk.Box(spacing=8)
+    preview_label = Gtk.Label(label="_Preview rate", use_underline=True, xalign=0, hexpand=True)
+    preview_rate = Gtk.DropDown.new_from_strings([f"{rate} fps" for rate in PREVIEW_RATES])
+    preview_rate.set_selected(PREVIEW_RATES.index(window.preview_rate))
+    preview_rate.update_property([Gtk.AccessibleProperty.LABEL], ["Preview rate"])
+    preview_rate.set_tooltip_text("Maximum frame rate for the live preview")
+    preview_label.set_mnemonic_widget(preview_rate)
+
+    def preview_changed(widget, _property):
+        index = widget.get_selected()
+        if index < len(PREVIEW_RATES):
+            window.set_preview_rate(PREVIEW_RATES[index])
+
+    preview_rate.connect("notify::selected", preview_changed)
+    preview_control.append(preview_label)
+    preview_control.append(preview_rate)
+    signal.append(preview_control)
     status_actions = Gtk.Box(spacing=6)
     status_actions.append(button("Diagnostics", "dialog-information-symbolic", window.show_diagnostics))
     signal.append(status_actions)

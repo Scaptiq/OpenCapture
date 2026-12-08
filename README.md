@@ -24,6 +24,10 @@ The system bridge starts at boot so OBS can receive video with OpenCapture close
 | Diagnose | See advertised USB modes, negotiated link speed, decoded input rate, and recording frame counts |
 | Use OBS | Capture from the independent **Elgato 4K X (Bridge)** V4L2 source |
 
+Choose **30 fps** or **60 fps** under **Signal → Preview rate** for the local
+preview. The limit applies to both SDR and tone-mapped HDR preview. The
+recording rate and independent OBS source follow their existing settings.
+
 Choose **Video encoder** in **Recording settings**. **Automatic** tries compatible
 GPU encoders and can fall back to the CPU before the first frame. You can also
 choose **VA-API (AMD and Intel)**, **NVIDIA NVENC**, or **CPU**. A selected GPU
