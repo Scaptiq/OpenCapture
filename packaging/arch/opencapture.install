@@ -1,5 +1,27 @@
-legacy_unit_matches() {
-    cmp -s "$1" - <<'EOF'
+_bridge=opencapture-bridge.service
+_legacy_bridge=elgato4k-capture.service
+_unit_dir=/usr/lib/systemd/system
+_migration=/run/opencapture-package/bridge-migration
+
+_bridge_live() {
+    [[ -d /run/systemd/system ]]
+}
+
+_unit_override() {
+    local directory
+    for directory in /etc/systemd/system /run/systemd/system /usr/local/lib/systemd/system; do
+        if [[ -e $directory/$1 || -L $directory/$1 ]]; then
+            printf '%s\n' "$directory/$1"
+            return
+        fi
+    done
+}
+
+_legacy_unit_matches() {
+    local binary
+    [[ -f $1 && ! -L $1 ]] || return 1
+    for binary in /usr/local/bin/elgato4k-linux /usr/local/bin/opencapture-bridge /usr/bin/elgato4k-linux /usr/bin/opencapture-bridge; do
+        if cmp -s -- "$1" - <<EOF
 [Unit]
 Description=Elgato 4K X High-Bandwidth USB Capture Bridge
 After=systemd-modules-load.service systemd-udevd.service
@@ -7,91 +29,369 @@ After=systemd-modules-load.service systemd-udevd.service
 [Service]
 Type=simple
 ExecStartPre=-/usr/bin/env modprobe v4l2loopback
-ExecStart=/usr/local/bin/elgato4k-linux --daemon --config /etc/elgato4k/capture.conf
+ExecStart=$binary --daemon --config /etc/elgato4k/capture.conf
 Restart=always
 RestartSec=2
 
 [Install]
 WantedBy=multi-user.target
 EOF
+        then
+            return 0
+        fi
+    done
+    return 1
 }
 
-legacy_module_matches() {
-    cmp -s "$1" - <<'EOF'
+_legacy_unit_masked() {
+    if [[ -L $1 ]]; then
+        [[ $(readlink -f -- "$1") == /dev/null ]]
+    else
+        [[ -f $1 && ! -s $1 ]]
+    fi
+}
+
+_write_bridge_migration() (
+    umask 077
+    local temporary
+    install -d -m 700 -- "${_migration%/*}" || return 1
+    temporary=$(mktemp -- "${_migration%/*}/.bridge-migration.XXXXXXXX") || return 1
+    if ! printf '%s\n' "$@" > "$temporary" || ! mv -fT -- "$temporary" "$_migration"; then
+        rm -f -- "$temporary"
+        return 1
+    fi
+)
+
+_stop_legacy_bridge() {
+    local main_pid
+    systemctl stop "$_legacy_bridge" &&
+        main_pid=$(systemctl show "$_legacy_bridge" --property=MainPID --value) &&
+        [[ $main_pid == 0 ]]
+}
+
+_prepare_bridge_migration() (
+    local operation=$1 legacy native mode manager_state boot_state control_lock main_pid earlier resume=no
+    # An interrupted handoff can leave an orphan under the old name until reboot.
+    if [[ -f $_migration ]] && IFS= read -r earlier < "$_migration" && [[ $earlier == blocked ]]; then
+        return 0
+    fi
+    # Later upgrades already use the canonical unit and need no handoff.
+    if [[ $operation == upgrade && -L $_unit_dir/$_legacy_bridge ]]; then
+        return 0
+    fi
+    if _bridge_live; then
+        # Share the device-settings lock while quiescing the old service.
+        exec {control_lock}>/run/opencapture-control.lock || return 1
+        flock "$control_lock" || return 1
+    fi
+
+    legacy=$(_unit_override "$_legacy_bridge")
+    native=$(_unit_override "$_bridge")
+    if [[ -n $legacy ]]; then
+        if _legacy_unit_masked "$legacy"; then
+            mode=masked
+        elif _legacy_unit_matches "$legacy"; then
+            mode=pending
+        else
+            mode=custom
+        fi
+    elif [[ -e $_unit_dir/$_legacy_bridge || -L $_unit_dir/$_legacy_bridge ]]; then
+        legacy=$_unit_dir/$_legacy_bridge
+        if [[ $operation == upgrade && -f $legacy && ! -L $legacy ]]; then
+            mode=pending
+        else
+            mode=custom
+        fi
+    else
+        mode=fresh
+    fi
+
+    boot_state=$(systemctl --root=/ is-enabled "$_legacy_bridge" 2>/dev/null) || true
+    if [[ $mode == pending ]] && _bridge_live; then
+        if ! manager_state=$(systemctl show "$_legacy_bridge" --property=Id,FragmentPath,LoadState,ActiveState,MainPID); then
+            _write_bridge_migration blocked "$legacy" "$boot_state" no "$native" || return 1
+            printf 'OpenCapture could not read the running bridge state. The new bridge will wait until the system restarts.\n' >&2
+            return 1
+        fi
+        manager_state=$'\n'$manager_state$'\n'
+        case $manager_state in
+            *$'\nId='"$_legacy_bridge"$'\n'*) ;;
+            *) _write_bridge_migration custom "$legacy" "$boot_state" no "$native"; return ;;
+        esac
+        case $manager_state in
+            *$'\nActiveState=active\n'*|*$'\nActiveState=activating\n'*|*$'\nActiveState=reloading\n'*) resume=yes ;;
+        esac
+        _write_bridge_migration pending "$legacy" "$boot_state" "$resume" "$native" || return 1
+        # A daemon-reload would orphan the old process when its name becomes an alias.
+        if [[ $resume == no && $manager_state == *$'\nMainPID=0\n'* && $manager_state != *$'\nActiveState=deactivating\n'* ]]; then
+            return 0
+        fi
+        case $manager_state in
+            *$'\nFragmentPath='"$legacy"$'\n'*|*$'\nFragmentPath='"$_unit_dir/$_legacy_bridge"$'\n'*) ;;
+            *) _write_bridge_migration custom "$legacy" "$boot_state" no "$native"; return ;;
+        esac
+        if ! _stop_legacy_bridge; then
+            _write_bridge_migration blocked "$legacy" "$boot_state" "$resume" "$native" || return 1
+            printf 'OpenCapture could not stop the old bridge. The new bridge will wait until the system restarts.\n' >&2
+            return 1
+        fi
+    elif [[ $mode == masked ]] && _bridge_live; then
+        # A mask without --now can leave the old unit running until its next stop.
+        if ! main_pid=$(systemctl show "$_legacy_bridge" --property=MainPID --value); then
+            _write_bridge_migration blocked "$legacy" "$boot_state" no "$native" || return 1
+            printf 'OpenCapture could not check the masked bridge. The previous mask was kept.\n' >&2
+            return 1
+        fi
+        if [[ $main_pid != 0 ]]; then
+            mode=masked-running
+        fi
+        _write_bridge_migration "$mode" "$legacy" "$boot_state" no "$native"
+    else
+        _write_bridge_migration "$mode" "$legacy" "$boot_state" "$resume" "$native"
+    fi
+)
+
+_import_capture_config() {
+    local old=/etc/elgato4k/capture.conf new=/etc/opencapture/capture.conf temporary result=0
+    [[ -f $old && ! -L $old && ! -e $new && ! -L $new ]] || return 0
+    [[ ! -L ${new%/*} ]] || return 0
+    if [[ ! -d ${new%/*} ]]; then
+        install -d -m 755 -- "${new%/*}" || return 1
+    fi
+    temporary=$(mktemp -- "${new%/*}/.capture.conf.XXXXXXXX") || return 1
+    if ! cp --preserve=mode,ownership,timestamps -- "$old" "$temporary"; then
+        result=1
+    elif ! ln -T -- "$temporary" "$new" 2>/dev/null && [[ ! -e $new && ! -L $new ]]; then
+        result=1
+    fi
+    rm -f -- "$temporary"
+    if (( result )); then
+        printf 'OpenCapture could not import %s. The previous configuration was kept.\n' "$old" >&2
+    fi
+    return "$result"
+}
+
+_move_stock_startup_file() {
+    local old=$1 new=$2 archive=$3 temporary update_service=${4:-no}
+    [[ ! -e $new && ! -L $new ]] || return 0
+    temporary=$(mktemp -- "${new%/*}/.opencapture-bridge.XXXXXXXX") || return 1
+    if ! cp --preserve=mode,ownership,timestamps -- "$old" "$temporary" ||
+        { [[ $update_service == yes ]] &&
+          ! sed 's/ENV{SYSTEMD_WANTS}="elgato4k-capture\.service"/ENV{SYSTEMD_WANTS}="opencapture-bridge.service"/' "$old" > "$temporary"; }; then
+        rm -f -- "$temporary"
+        return 1
+    fi
+    if ! ln -T -- "$temporary" "$new" 2>/dev/null; then
+        rm -f -- "$temporary"
+        [[ -e $new || -L $new ]]
+        return
+    fi
+    if ! mv --update=none-fail --no-target-directory -- "$old" "$archive"; then
+        if [[ $new -ef $temporary ]]; then
+            rm -- "$new"
+        fi
+        rm -f -- "$temporary"
+        return 1
+    fi
+    rm -f -- "$temporary"
+}
+
+_backup_stock_legacy_files() {
+    local legacy_unit=$1 old_module=/etc/modprobe.d/elgato4k.conf backup
+    local old_modules_load=/etc/modules-load.d/elgato4k.conf new_modules_load=/etc/modules-load.d/opencapture-bridge.conf
+    local old_udev=/etc/udev/rules.d/99-elgato4k.rules new_udev=/etc/udev/rules.d/99-opencapture-bridge.rules
+    local migrate_modules_load=no migrate_udev=no
+    local -a files=()
+    if [[ -n $legacy_unit && $legacy_unit != "$_unit_dir/$_legacy_bridge" ]] && _legacy_unit_matches "$legacy_unit"; then
+        files+=("$legacy_unit")
+    fi
+    if [[ -f $old_module && ! -L $old_module ]] && cmp -s -- "$old_module" - <<'EOF'
 options uvcvideo nodrop=0
 options v4l2loopback video_nr=10 card_label="Elgato 4K X (Bridge)" exclusive_caps=1
 EOF
-}
-
-migrate_legacy_bridge() {
-    local old_unit=/etc/systemd/system/elgato4k-capture.service
-    local old_module=/etc/modprobe.d/elgato4k.conf
-    local service=elgato4k-capture.service
-    local backup
-    local -a files=()
-
-    if [[ -e $old_unit || -L $old_unit ]]; then
-        if [[ -L $old_unit ]] || ! legacy_unit_matches "$old_unit"; then
-            printf 'OpenCapture kept an existing custom bridge service at %s.\n' "$old_unit" >&2
-            return 0
-        fi
-        files+=("$old_unit")
-    fi
-    if [[ -e $old_module || -L $old_module ]]; then
-        if [[ -L $old_module ]] || ! legacy_module_matches "$old_module"; then
-            printf 'OpenCapture kept an existing custom loopback configuration at %s.\n' "$old_module" >&2
-            return 0
-        fi
+    then
         files+=("$old_module")
     fi
-    if (( ${#files[@]} == 0 )); then
+    if [[ -f $old_modules_load && ! -L $old_modules_load && ! -e $new_modules_load && ! -L $new_modules_load ]] &&
+        cmp -s -- "$old_modules_load" - <<'EOF'
+v4l2loopback
+EOF
+    then
+        migrate_modules_load=yes
+    fi
+    if [[ -f $old_udev && ! -L $old_udev && ! -e $new_udev && ! -L $new_udev ]] &&
+        cmp -s -- "$old_udev" - <<'EOF'
+# Allow non-root access to Elgato 4K X / 4K S USB devices
+SUBSYSTEM=="usb", ATTR{idVendor}=="0fd9", ATTR{idProduct}=="009b|009c|009d|00ae|00af", MODE="0660", GROUP="video", TAG+="uaccess"
+# Auto-start the high-bandwidth capture bridge whenever a SuperSpeed 4K X connects
+ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="0fd9", ATTR{idProduct}=="009b|009c", ENV{DEVTYPE}=="usb_device", TAG+="systemd", ENV{SYSTEMD_WANTS}="elgato4k-capture.service"
+EOF
+    then
+        migrate_udev=yes
+    fi
+    if (( ${#files[@]} == 0 )) && [[ $migrate_modules_load == no && $migrate_udev == no ]]; then
         return 0
     fi
 
-    backup=$(mktemp -d /etc/opencapture-legacy.XXXXXXXX) || return 1
-    if [[ -f $old_unit ]]; then
-        # Moving the stock file also saves a recoverable copy.
-        mv -- "$old_unit" "$backup/elgato4k-capture.service.disabled" || return 1
+    backup=$(mktemp -d -- /etc/opencapture-legacy.XXXXXXXX) || return 1
+    if (( ${#files[@]} )); then
+        mv -t "$backup" -- "${files[@]}" || return 1
     fi
-    if [[ -f $old_module ]] && ! mv -- "$old_module" "$backup/elgato4k.conf.disabled"; then
-        if [[ -f $backup/elgato4k-capture.service.disabled ]]; then
-            mv -- "$backup/elgato4k-capture.service.disabled" "$old_unit"
-        fi
-        return 1
+    if [[ $migrate_modules_load == yes ]]; then
+        install -d -- "$backup/modules-load.d" || return 1
+        _move_stock_startup_file "$old_modules_load" "$new_modules_load" "$backup/modules-load.d/elgato4k.conf" || return 1
     fi
-    if { [[ -d /run/systemd/system ]] && ! systemctl daemon-reload; } || ! systemctl reenable "$service"; then
-        if [[ -f $backup/elgato4k-capture.service.disabled ]]; then
-            mv -- "$backup/elgato4k-capture.service.disabled" "$old_unit"
-        fi
-        if [[ -f $backup/elgato4k.conf.disabled ]]; then
-            mv -- "$backup/elgato4k.conf.disabled" "$old_module"
-        fi
-        if [[ -d /run/systemd/system ]]; then
-            systemctl daemon-reload || true
-        fi
-        systemctl reenable "$service" || true
-        return 1
+    if [[ $migrate_udev == yes ]]; then
+        install -d -- "$backup/udev/rules.d" || return 1
+        _move_stock_startup_file "$old_udev" "$new_udev" "$backup/udev/rules.d/99-elgato4k.rules" yes || return 1
     fi
-    printf 'OpenCapture migrated the legacy bridge. Backups: %s. Restart Linux to load its video outputs.\n' "$backup"
+    printf 'OpenCapture kept a backup of the stock legacy files in %s.\n' "$backup"
+}
+
+_wants_target() {
+    local link=$1 target
+    [[ -L $link ]] || return 1
+    target=$(readlink -- "$link") || return 1
+    if [[ $target != /* ]]; then
+        target=${link%/*}/$target
+    fi
+    realpath -ms -- "$target"
+}
+
+_migrate_bridge_wants() {
+    local retired=$1 directory old_link new_link target
+    for directory in /etc/systemd/system /run/systemd/system; do
+        old_link=$directory/multi-user.target.wants/$_legacy_bridge
+        new_link=$directory/multi-user.target.wants/$_bridge
+        target=$(_wants_target "$old_link") || continue
+        [[ $target == "$_unit_dir/$_legacy_bridge" || $target == "$retired" ]] || continue
+        if [[ ! -e $new_link && ! -L $new_link ]]; then
+            ln -sT -- "$_unit_dir/$_bridge" "$new_link" || return 1
+        elif [[ $(_wants_target "$new_link") != "$_unit_dir/$_bridge" ]]; then
+            continue
+        fi
+        # Only replace the generated default dependency. Custom target links still use the alias.
+        rm -- "$old_link" || return 1
+    done
+}
+
+_migrate_bridge_mask() {
+    local legacy=$1 directory override new_mask=${1%/*}/$_bridge
+    for directory in /etc/systemd/system /run/systemd/system /usr/local/lib/systemd/system; do
+        override=$directory/$_legacy_bridge
+        if [[ $override != "$legacy" && ( -e $override || -L $override ) ]]; then
+            # Keep masking the old name if moving its mask would expose another override.
+            ln -sT -- /dev/null "$new_mask"
+            return
+        fi
+    done
+    mv --update=none-fail --no-target-directory -- "$legacy" "$new_mask"
+}
+
+_legacy_bridge_is_quiescent() {
+    local expected_fragment=$1 state
+    state=$(systemctl show "$_legacy_bridge" --property=Id,FragmentPath,LoadState,ActiveState,MainPID) || return 1
+    state=$'\n'$state$'\n'
+    if [[ $state == *$'\nId='"$_bridge"$'\n'* ]]; then
+        return 0
+    fi
+    [[ $state == *$'\nId='"$_legacy_bridge"$'\n'* ]] || return 1
+    if [[ $state == *$'\nMainPID=0\n'* && ( $state == *$'\nActiveState=inactive\n'* || $state == *$'\nActiveState=failed\n'* ) ]]; then
+        return 0
+    fi
+    case $state in
+        *$'\nFragmentPath='"$expected_fragment"$'\n'*|*$'\nFragmentPath='"$_unit_dir/$_legacy_bridge"$'\n'*)
+            _stop_legacy_bridge ;;
+        *) return 1 ;;
+    esac
+}
+
+_finish_bridge_migration() (
+    local control_lock
+    local -a handoff
+    [[ -f $_migration ]] || return 0
+    mapfile -t handoff < "$_migration"
+    local mode=${handoff[0]} legacy=${handoff[1]} boot_state=${handoff[2]} resume=${handoff[3]} native=${handoff[4]}
+    if [[ $mode == blocked ]]; then
+        return 0
+    fi
+    if [[ $mode == pending ]] && _bridge_live; then
+        # An already launched device-settings action can restart the old service
+        # after pre_upgrade releases its lock. Check again before any reload.
+        exec {control_lock}>/run/opencapture-control.lock || return 1
+        flock "$control_lock" || return 1
+        if ! _legacy_bridge_is_quiescent "$legacy"; then
+            _write_bridge_migration blocked "$legacy" "$boot_state" "$resume" "$native" || return 1
+            printf 'OpenCapture could not confirm the old bridge had stopped. The new bridge will wait until the system restarts.\n' >&2
+            return 1
+        fi
+    fi
+    _import_capture_config || true
+    if [[ $mode == custom ]]; then
+        printf 'OpenCapture kept the existing bridge override at %s.\n' "$legacy"
+        rm -f -- "$_migration"
+        return
+    fi
+    if [[ $mode == masked && -z $native ]]; then
+        _migrate_bridge_mask "$legacy" || return 1
+        printf 'OpenCapture kept the bridge %s.\n' "${boot_state:-masked}"
+    elif [[ $mode == masked-running && -z $native ]]; then
+        ln -sT -- /dev/null "${legacy%/*}/$_bridge" || return 1
+        printf 'OpenCapture kept the old mask while its bridge is running.\n'
+    fi
+    if [[ $mode == pending || $mode == fresh ]]; then
+        _backup_stock_legacy_files "$legacy" || return 1
+    fi
+    if [[ $mode != fresh && $mode != masked-running && -z $native ]]; then
+        _migrate_bridge_wants "$legacy" || return 1
+    fi
+    if _bridge_live; then
+        systemctl daemon-reload || return 1
+    fi
+    rm -f -- "$_migration" || return 1
+    if [[ $mode == fresh && -z $native ]]; then
+        # DKMS builds the module in a post-transaction hook, after this script.
+        systemctl --root=/ enable "$_bridge"
+    elif [[ $mode == pending && $resume == yes && -z $native ]] && _bridge_live; then
+        systemctl start "$_bridge"
+    fi
+)
+
+pre_install() {
+    _prepare_bridge_migration install
 }
 
 post_install() {
-    migrate_legacy_bridge || return 1
-    # DKMS builds the module in a post-transaction hook, after this script.
-    systemctl enable elgato4k-capture.service
+    _finish_bridge_migration
+}
+
+pre_upgrade() {
+    _prepare_bridge_migration upgrade
 }
 
 post_upgrade() {
-    migrate_legacy_bridge
+    _finish_bridge_migration
 }
 
 pre_remove() {
-    # An existing administrator-installed service belongs to the old installer.
-    if [ ! -e /etc/systemd/system/elgato4k-capture.service ]; then
-        if [ -d /run/systemd/system ]; then
-            systemctl disable --now elgato4k-capture.service
-        else
-            systemctl disable elgato4k-capture.service
+    # Preserve administrator-managed units and dependencies.
+    local override legacy link
+    override=$(_unit_override "$_bridge")
+    legacy=$(_unit_override "$_legacy_bridge")
+    if [[ -z $override || $(_wants_target "$override") == "$_unit_dir/$_bridge" ]]; then
+        if _bridge_live && systemctl is-active --quiet "$_bridge"; then
+            systemctl stop "$_bridge" || return 1
         fi
+        for link in {/etc,/run}/systemd/system/multi-user.target.wants/{$_bridge,$_legacy_bridge}; do
+            if [[ ${link##*/} == "$_legacy_bridge" && -n $legacy ]]; then
+                case $(_wants_target "$legacy") in
+                    "$_unit_dir/$_bridge"|"$_unit_dir/$_legacy_bridge") ;;
+                    *) continue ;;
+                esac
+            fi
+            case $(_wants_target "$link") in
+                "$_unit_dir/$_bridge"|"$_unit_dir/$_legacy_bridge") rm -- "$link" || return 1 ;;
+            esac
+        done
     fi
 }

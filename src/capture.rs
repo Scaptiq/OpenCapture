@@ -794,7 +794,7 @@ impl StreamHandle {
             }
             if err == rusb::Error::Busy {
                 return Err(ElgatoError::UvcTransfer(
-                    "4K X streaming interface is busy (stop OBS, other capture apps, or `sudo systemctl stop elgato4k-capture`)".into(),
+                    "4K X streaming interface is busy (stop OBS, other capture apps, or `sudo systemctl stop opencapture-bridge`)".into(),
                 ));
             }
             return Err(err.into());

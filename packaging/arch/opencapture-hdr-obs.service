@@ -1,7 +1,7 @@
 [Unit]
 Description=OpenCapture HDR to SDR preview and OBS bridge
-After=elgato4k-capture.service
-PartOf=elgato4k-capture.service
+After=opencapture-bridge.service elgato4k-capture.service
+PartOf=opencapture-bridge.service elgato4k-capture.service
 
 [Service]
 RuntimeDirectory=opencapture-hdr-obs

@@ -104,14 +104,19 @@ sudo pacman -S v4l2loopback-dkms linux-headers
 sudo opencapture-bridge --install
 ```
 
-This sets up:
-- `/etc/modprobe.d/elgato4k.conf` (`options uvcvideo nodrop=0` and `options v4l2loopback video_nr=10 card_label="Elgato 4K X (Bridge)" exclusive_caps=1`)
-- `/etc/modules-load.d/elgato4k.conf` (`v4l2loopback` loaded on boot)
-- `/etc/udev/rules.d/99-elgato4k.rules` (non-root USB permissions + hotplug trigger)
-- `/etc/elgato4k/capture.conf` (`FORMAT=auto`, `SIZE=auto`, `FPS=auto` prefers YU12 at 4K60 on native 10Gbps, 1440p60 in 10Gbps VMs, and 1080p60 at 5Gbps)
-- `/etc/systemd/system/elgato4k-capture.service` (auto-starts `opencapture-bridge --daemon`, reconnects automatically across unplug/replug)
+The standalone installer uses these locations.
 
-In OBS Studio, select **Video Capture Device (V4L2)** -> **Elgato 4K X (Bridge)** (`/dev/video10`). To override the resolution/format (for example `4K120 MJPG`), edit `/etc/elgato4k/capture.conf` and run `sudo systemctl restart elgato4k-capture`. Remove everything anytime with `sudo opencapture-bridge --uninstall`.
+- `/etc/modprobe.d/opencapture-standalone.conf` configures the loopback video device.
+- `/etc/modules-load.d/opencapture-bridge.conf` loads `v4l2loopback` at boot.
+- `/etc/udev/rules.d/99-opencapture-bridge.rules` sets USB access and starts the bridge on hotplug.
+- `/etc/opencapture/capture.conf` holds capture settings. Automatic mode prefers YU12 at 4K60 on native 10 Gbps, 1440p60 in 10 Gbps VMs, and 1080p60 at 5 Gbps.
+- `/etc/systemd/system/opencapture-bridge.service` starts the bridge at boot and reconnects it across unplug and replug.
+
+In OBS Studio, choose **Elgato 4K X (Bridge)** under **Video Capture Device
+(V4L2)**. For a standalone service, edit `/etc/opencapture/capture.conf` to
+override the mode, then restart `opencapture-bridge.service`. Use
+`sudo opencapture-bridge --uninstall` to remove the standalone service.
+Keep or edit your capture configuration for a later installation.
 
 If OBS cannot open a bridge configured for NV12, choose **YU12** (planar YUV
 4:2:0) in the source properties when available. Some libv4l2 builds expose

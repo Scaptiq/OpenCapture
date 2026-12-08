@@ -26,7 +26,7 @@ if ! /usr/bin/flock -n 9; then
     exit 1
 fi
 
-service=elgato4k-capture.service
+service=$(/usr/lib/opencapture/opencapture-bridge-unit)
 config_dir=/etc/opencapture
 config=$config_dir/bridge-mode.conf
 if [[ $1 == restart ]]; then
@@ -60,7 +60,7 @@ check_fast_link() {
 }
 
 if [[ $1 == capture-mode ]]; then
-    if [[ $(/usr/bin/systemctl show "$service" --property=FragmentPath --value) != /usr/lib/systemd/system/elgato4k-capture.service ]]; then
+    if [[ $(/usr/bin/systemctl show "$service" --property=FragmentPath --value) != /usr/lib/systemd/system/opencapture-bridge.service ]]; then
         printf 'The capture presets require the OpenCapture system package service.\n' >&2
         exit 1
     fi

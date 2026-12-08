@@ -5,6 +5,7 @@ Wants=opencapture-hdr-obs.service
 
 [Service]
 NotifyAccess=main
+ExecCondition=/usr/lib/opencapture/opencapture-bridge-unit --can-start
 ExecStartPre=/usr/bin/modprobe v4l2loopback
 EnvironmentFile=-/etc/opencapture/bridge-mode.conf
 Environment=OPENCAPTURE_HDR_OBS=1

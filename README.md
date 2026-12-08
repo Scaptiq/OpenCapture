@@ -56,6 +56,11 @@ the native OBS HDR10 source, and the HDR loopback driver.
 5. Restart Linux to load the driver built by DKMS, then open **OpenCapture**
    from the application menu.
 
+The packaged bridge runs as **opencapture-bridge.service**. Updates can briefly
+restart an active bridge as they migrate its service name. The package imports
+previous capture settings when `/etc/opencapture/capture.conf` is absent.
+The **Device settings** panel still controls the graphical presets.
+
 HDMI audio uses the desktop session's existing PulseAudio or PipeWire
 PulseAudio service. OpenCapture identifies the 4K X by its USB IDs when the
 audio server provides them. The **HDMI audio** panel shows the left and right

@@ -63,11 +63,11 @@ fn print_usage() {
     println!("                                         --duration <SECS> --frames <N>");
     println!("                                         --urb-count <N> --urb-size <BYTES>");
     println!("    --daemon                    Plug-and-play hotplug bridge to v4l2loopback (4K X)");
-    println!("                                Options: --config <PATH> (default: /etc/elgato4k/capture.conf)");
+    println!("                                Options: --config <PATH> (default: /etc/opencapture/capture.conf)");
     println!("                                         --format <auto|...> --size <auto|WxH> --fps <auto|N>");
     println!("                                         --v4l2-out <auto|DEV> --urb-count <N> --urb-size <BYTES>");
-    println!("    --install                   Install udev, modprobe, v4l2loopback, and systemd auto-bridge");
-    println!("    --uninstall                 Remove plug-and-play service, udev, and modprobe rules");
+    println!("    --install                   Install the standalone boot bridge and device rules");
+    println!("    --uninstall                 Remove the standalone bridge and keep capture settings");
     println!("    --status                    Read current device settings");
     println!("    --firmware-version          Read firmware version\n");
     println!("    --hdmi-range <VALUE>        Set HDMI color range");

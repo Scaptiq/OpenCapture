@@ -6,19 +6,19 @@
 //! automatically recovering across USB disconnects and reconnects.
 //!
 //! `--install` configures `udev`, `modprobe.d` (`uvcvideo nodrop=0` and
-//! `v4l2loopback`), `modules-load.d`, `/etc/elgato4k/capture.conf`, and a
+//! `v4l2loopback`), `modules-load.d`, `/etc/opencapture/capture.conf`, and a
 //! `systemd` service so capture is ready automatically on boot and hotplug.
 
 use std::fmt::Display;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 #[cfg(target_os = "linux")]
 use std::os::linux::net::SocketAddrExt;
 #[cfg(target_os = "linux")]
 use std::os::unix::ffi::OsStrExt;
 #[cfg(target_os = "linux")]
 use std::os::unix::net::{SocketAddr, UnixDatagram};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::thread;
 use std::time::Duration;
@@ -36,7 +36,8 @@ use crate::error::ElgatoError;
 use crate::settings::{DeviceModel, HdrToneMapping};
 
 /// Default configuration file read by `--daemon`.
-pub const DEFAULT_CONFIG_PATH: &str = "/etc/elgato4k/capture.conf";
+pub const DEFAULT_CONFIG_PATH: &str = "/etc/opencapture/capture.conf";
+const LEGACY_CONFIG_PATH: &str = "/etc/elgato4k/capture.conf";
 /// Default fallback `v4l2loopback` node if sysfs discovery finds no labeled virtual node.
 pub const DEFAULT_V4L2_NODE: &str = "/dev/video10";
 /// Human-readable label configured for `v4l2loopback` so OBS clearly distinguishes it.
@@ -46,11 +47,15 @@ const HDR_CONVERSION_CARD_LABEL: &str = "OpenCapture HDR Conversion";
 const OBS_HDR_CARD_LABEL: &str = "OpenCapture OBS HDR";
 
 const INSTALL_BIN_PATH: &str = "/usr/local/bin/opencapture-bridge";
-const SERVICE_NAME: &str = "elgato4k-capture.service";
-const SERVICE_PATH: &str = "/etc/systemd/system/elgato4k-capture.service";
-const UDEV_RULES_PATH: &str = "/etc/udev/rules.d/99-elgato4k.rules";
-const MODPROBE_PATH: &str = "/etc/modprobe.d/elgato4k.conf";
-const MODULES_LOAD_PATH: &str = "/etc/modules-load.d/elgato4k.conf";
+const SYSTEM_BIN_PATH: &str = "/usr/bin/opencapture-bridge";
+const SERVICE_NAME: &str = "opencapture-bridge.service";
+const SERVICE_PATH: &str = "/etc/systemd/system/opencapture-bridge.service";
+const PACKAGED_SERVICE_PATH: &str = "/usr/lib/systemd/system/opencapture-bridge.service";
+const LEGACY_SERVICE_NAME: &str = "elgato4k-capture.service";
+// Use a separate basename from the package's loopback configuration.
+const MODPROBE_PATH: &str = "/etc/modprobe.d/opencapture-standalone.conf";
+const UDEV_RULES_PATH: &str = "/etc/udev/rules.d/99-opencapture-bridge.rules";
+const MODULES_LOAD_PATH: &str = "/etc/modules-load.d/opencapture-bridge.conf";
 
 type CaptureMode = (CaptureFormat, u16, u16, u32);
 
@@ -488,27 +493,43 @@ fn load_config_with_overrides(
     config_path: Option<&Path>,
     overrides: &DaemonConfig,
 ) -> Result<DaemonConfig, Box<dyn std::error::Error>> {
-    let mut cfg = match config_path {
-        Some(path) => {
-            let content = fs::read_to_string(path)
-                .map_err(|e| format!("Failed to read config {}: {e}", path.display()))?;
-            DaemonConfig::parse(&content)
-                .map_err(|e| format!("Invalid config {}: {e}", path.display()))?
-        }
-        None => {
-            let default_path = Path::new(DEFAULT_CONFIG_PATH);
-            if default_path.exists() {
-                let content = fs::read_to_string(default_path)
-                    .map_err(|e| format!("Failed to read {}: {e}", default_path.display()))?;
-                DaemonConfig::parse(&content)
-                    .map_err(|e| format!("Invalid {}: {e}", default_path.display()))?
-            } else {
-                DaemonConfig::default()
-            }
-        }
+    let path = match config_path {
+        Some(path) => Some(path),
+        None => implicit_config_path(Path::new(DEFAULT_CONFIG_PATH), Path::new(LEGACY_CONFIG_PATH))?,
     };
+    let mut cfg = path.map(read_config).transpose()?.unwrap_or_default();
     cfg.apply_overrides(overrides);
     Ok(cfg)
+}
+
+fn path_present(path: &Path) -> io::Result<bool> {
+    // Unlike exists(), this preserves broken links as explicit administrator choices.
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn implicit_config_path<'a>(
+    native: &'a Path,
+    legacy: &'a Path,
+) -> Result<Option<&'a Path>, Box<dyn std::error::Error>> {
+    for path in [native, legacy] {
+        if path_present(path)
+            .map_err(|e| format!("Failed to inspect config {}: {e}", path.display()))?
+        {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
+fn read_config(path: &Path) -> Result<DaemonConfig, Box<dyn std::error::Error>> {
+    let content = fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read config {}: {e}", path.display()))?;
+    DaemonConfig::parse(&content)
+        .map_err(|e| format!("Invalid config {}: {e}", path.display()).into())
 }
 
 struct BridgeStatus {
@@ -801,7 +822,7 @@ pub fn run_daemon(
 
 fn default_capture_conf_contents() -> String {
     format!(
-        "# Elgato 4K X Plug-and-Play Capture Bridge Configuration\n\
+        "# OpenCapture bridge configuration for the Elgato 4K X\n\
          # Values of 'auto' automatically pick the best mode for the USB link:\n\
          #   - 10Gbps bare-metal Linux : 3840x2160 @ 60 YU12\n\
          #   - 10Gbps hypervisor VM    : 2560x1440 @ 60 YU12\n\
@@ -820,11 +841,13 @@ fn default_capture_conf_contents() -> String {
     )
 }
 
-fn udev_rules_contents() -> &'static str {
-    "# Allow non-root access to Elgato 4K X / 4K S USB devices\n\
-     SUBSYSTEM==\"usb\", ATTR{idVendor}==\"0fd9\", ATTR{idProduct}==\"009b|009c|009d|00ae|00af\", MODE=\"0660\", GROUP=\"video\", TAG+=\"uaccess\"\n\
-     # Auto-start the high-bandwidth capture bridge whenever a SuperSpeed 4K X connects\n\
-     ACTION==\"add\", SUBSYSTEM==\"usb\", ATTR{idVendor}==\"0fd9\", ATTR{idProduct}==\"009b|009c\", ENV{DEVTYPE}==\"usb_device\", TAG+=\"systemd\", ENV{SYSTEMD_WANTS}=\"elgato4k-capture.service\"\n"
+fn udev_rules_contents() -> String {
+    format!(
+        "# Allow non-root access to Elgato 4K X / 4K S USB devices\n\
+         SUBSYSTEM==\"usb\", ATTR{{idVendor}}==\"0fd9\", ATTR{{idProduct}}==\"009b|009c|009d|00ae|00af\", MODE=\"0660\", GROUP=\"video\", TAG+=\"uaccess\"\n\
+         # Auto-start the capture bridge whenever a SuperSpeed 4K X connects\n\
+         ACTION==\"add\", SUBSYSTEM==\"usb\", ATTR{{idVendor}}==\"0fd9\", ATTR{{idProduct}}==\"009b|009c\", ENV{{DEVTYPE}}==\"usb_device\", TAG+=\"systemd\", ENV{{SYSTEMD_WANTS}}=\"{SERVICE_NAME}\"\n"
+    )
 }
 
 fn modprobe_contents() -> String {
@@ -837,13 +860,13 @@ fn modprobe_contents() -> String {
 fn systemd_service_contents(bin_path: &str) -> String {
     format!(
         "[Unit]\n\
-         Description=Elgato 4K X High-Bandwidth USB Capture Bridge\n\
+         Description=OpenCapture 4K X capture bridge\n\
          After=systemd-modules-load.service systemd-udevd.service\n\
          \n\
          [Service]\n\
          Type=simple\n\
          ExecStartPre=-/usr/bin/env modprobe v4l2loopback\n\
-         ExecStart={bin_path} --daemon --config {DEFAULT_CONFIG_PATH}\n\
+         ExecStart={bin_path} --daemon\n\
          Restart=always\n\
          RestartSec=2\n\
          \n\
@@ -876,27 +899,124 @@ fn run_cmd_checked(program: &str, args: &[&str]) -> Result<(), Box<dyn std::erro
     Ok(())
 }
 
-fn ensure_stable_binary() -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let current = std::env::current_exe()?;
-    if current == Path::new("/usr/bin/opencapture-bridge")
-        || current == Path::new(INSTALL_BIN_PATH)
-    {
-        return Ok(current);
+fn check_standalone_units() -> Result<(), Box<dyn std::error::Error>> {
+    if path_present(Path::new(PACKAGED_SERVICE_PATH))? {
+        return Err(
+            "The OpenCapture package owns this bridge. Manage it through your package manager."
+                .into(),
+        );
+    }
+    // A unit recently placed on disk may not yet be visible in the manager.
+    for directory in [
+        "/etc/systemd/system",
+        "/run/systemd/system",
+        "/usr/local/lib/systemd/system",
+        "/usr/lib/systemd/system",
+    ] {
+        let legacy = Path::new(directory).join(LEGACY_SERVICE_NAME);
+        if path_present(&legacy)? {
+            return Err(format!("An existing bridge at {} must be migrated before using the standalone installer. The OpenCapture system package can migrate the stock service.", legacy.display()).into());
+        }
     }
 
-    let dest = Path::new(INSTALL_BIN_PATH);
-    if let Some(parent) = dest.parent() {
+    for unit in [LEGACY_SERVICE_NAME, SERVICE_NAME] {
+        let output = Command::new("systemctl")
+            .args(["show", "--property=LoadState,ActiveState,FragmentPath", unit])
+            .output()?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        let property = |name| {
+            text.lines()
+                .filter_map(|line| line.split_once('='))
+                .find_map(|(key, value)| (key == name).then_some(value))
+        };
+        let available = property("LoadState") == Some("not-found")
+            && matches!(property("ActiveState"), Some("inactive" | "failed"));
+        let standalone = unit == SERVICE_NAME
+            && output.status.success()
+            && property("LoadState") == Some("loaded")
+            && property("FragmentPath") == Some(SERVICE_PATH)
+            && path_present(Path::new(SERVICE_PATH))?;
+        if !(available || standalone) {
+            return Err(format!("Cannot manage {unit} with the standalone installer. It is already managed elsewhere or systemd could not report its state.").into());
+        }
+    }
+    Ok(())
+}
+
+fn generated_files(bin_path: &Path) -> [(&'static str, String); 4] {
+    [
+        (
+            SERVICE_PATH,
+            systemd_service_contents(&bin_path.to_string_lossy()),
+        ),
+        (MODULES_LOAD_PATH, "v4l2loopback\n".to_owned()),
+        (MODPROBE_PATH, modprobe_contents()),
+        (UDEV_RULES_PATH, udev_rules_contents()),
+    ]
+}
+
+fn generated_file_matches(path: &Path, contents: &str) -> io::Result<Option<bool>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(Some(fs::read(path)? == contents.as_bytes())),
+        Ok(_) => Ok(Some(false)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn write_new_file(path: &Path, contents: &str) -> io::Result<()> {
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    if let Err(error) = file.write_all(contents.as_bytes()) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn install_standalone_binary(current: &Path, destination: &Path, updating: bool) -> io::Result<()> {
+    if current == destination {
+        return Ok(());
+    }
+    match fs::symlink_metadata(destination) {
+        Ok(metadata) if updating && metadata.is_file() => {}
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("Keeping existing binary {}", destination.display()),
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = dest.with_extension("tmp");
-    fs::copy(&current, &tmp)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
+
+    let staging = destination.with_extension(format!("{}.tmp", std::process::id()));
+    let mut temporary = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staging)?;
+    let result = (|| {
+        io::copy(&mut fs::File::open(current)?, &mut temporary)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            temporary.set_permissions(fs::Permissions::from_mode(0o755))?;
+        }
+        drop(temporary);
+        if updating {
+            fs::rename(&staging, destination)
+        } else {
+            fs::hard_link(&staging, destination)?;
+            fs::remove_file(&staging)
+        }
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&staging);
     }
-    fs::rename(&tmp, dest)?;
-    Ok(dest.to_path_buf())
+    result
 }
 
 fn ensure_v4l2loopback_loaded() -> Result<(), Box<dyn std::error::Error>> {
@@ -941,14 +1061,36 @@ fn ensure_v4l2loopback_loaded() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Install persistent plug-and-play system integration (`udev`, `modprobe.d`, `v4l2loopback`,
-/// `/etc/elgato4k/capture.conf`, and `elgato4k-capture.service`).
+/// `/etc/opencapture/capture.conf`, and `opencapture-bridge.service`).
 pub fn install_plug_and_play() -> Result<(), Box<dyn std::error::Error>> {
     if !cfg!(target_os = "linux") {
         return Err("--install is only supported on Linux".into());
     }
     require_root("--install")?;
+    check_standalone_units()?;
 
-    let bin_path = ensure_stable_binary()?;
+    let current = std::env::current_exe()?;
+    let bin_path = if current == Path::new(SYSTEM_BIN_PATH) {
+        Path::new(SYSTEM_BIN_PATH)
+    } else {
+        Path::new(INSTALL_BIN_PATH)
+    };
+    let files = generated_files(bin_path);
+    let mut missing = Vec::new();
+    for (name, contents) in &files {
+        match generated_file_matches(Path::new(name), contents)? {
+            Some(false) => return Err(format!("Keeping administrator-managed file {name}. The standalone bridge was not changed.").into()),
+            Some(true) => {}
+            None => missing.push((*name, contents)),
+        }
+    }
+    let existing_config =
+        implicit_config_path(Path::new(DEFAULT_CONFIG_PATH), Path::new(LEGACY_CONFIG_PATH))?;
+    if let Some(path) = existing_config {
+        read_config(path)?;
+    }
+    let updating = !missing.iter().any(|(name, _)| *name == SERVICE_PATH);
+    install_standalone_binary(&current, bin_path, updating)?;
     ensure_v4l2loopback_loaded()?;
 
     // Apply uvcvideo nodrop=0 right away if uvcvideo is loaded.
@@ -957,40 +1099,32 @@ pub fn install_plug_and_play() -> Result<(), Box<dyn std::error::Error>> {
         let _ = fs::write(nodrop_param, b"0\n");
     }
 
-    fs::create_dir_all("/etc/modules-load.d")?;
-    fs::create_dir_all("/etc/modprobe.d")?;
-    fs::create_dir_all("/etc/udev/rules.d")?;
-    fs::create_dir_all("/etc/elgato4k")?;
-    fs::create_dir_all("/etc/systemd/system")?;
-
-    fs::write(MODULES_LOAD_PATH, "v4l2loopback\n")?;
-    fs::write(MODPROBE_PATH, modprobe_contents())?;
-    fs::write(UDEV_RULES_PATH, udev_rules_contents())?;
-
-    let conf_path = Path::new(DEFAULT_CONFIG_PATH);
-    if !conf_path.exists() {
-        fs::write(conf_path, default_capture_conf_contents())?;
-        println!("Created {DEFAULT_CONFIG_PATH}");
-    } else {
-        println!("Keeping existing {DEFAULT_CONFIG_PATH}");
+    for (name, contents) in missing {
+        let path = Path::new(name);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        write_new_file(path, contents)?;
+    }
+    let conf_path = existing_config.unwrap_or_else(|| Path::new(DEFAULT_CONFIG_PATH));
+    if existing_config.is_none() {
+        if let Some(parent) = conf_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        write_new_file(conf_path, &default_capture_conf_contents())?;
     }
 
-    fs::write(
-        SERVICE_PATH,
-        systemd_service_contents(&bin_path.to_string_lossy()),
-    )?;
-
-    run_cmd_checked("udevadm", &["control", "--reload-rules"])?;
     run_cmd_checked("systemctl", &["daemon-reload"])?;
+    run_cmd_checked("udevadm", &["control", "--reload-rules"])?;
     run_cmd_checked("systemctl", &["enable", SERVICE_NAME])?;
     run_cmd_checked("systemctl", &["restart", SERVICE_NAME])?;
 
     let active_node = find_loopback_device(Path::new("/sys"), Path::new("/dev"))
         .unwrap_or_else(|| DEFAULT_V4L2_NODE.to_string());
 
-    println!("\nElgato 4K X Plug-and-Play installed and enabled:");
+    println!("\nOpenCapture bridge installed and enabled:");
     println!("  Binary  : {}", bin_path.display());
-    println!("  Config  : {DEFAULT_CONFIG_PATH}");
+    println!("  Config  : {}", conf_path.display());
     println!("  Service : {SERVICE_NAME}");
     println!("  V4L2    : {active_node} (\"{BRIDGE_CARD_LABEL}\")");
     println!("\nIn OBS Studio, select Video Capture Device (V4L2) -> \"{BRIDGE_CARD_LABEL}\" ({active_node}).");
@@ -1004,32 +1138,40 @@ pub fn uninstall_plug_and_play() -> Result<(), Box<dyn std::error::Error>> {
         return Err("--uninstall is only supported on Linux".into());
     }
     require_root("--uninstall")?;
+    check_standalone_units()?;
 
-    let _ = Command::new("systemctl")
-        .args(["disable", "--now", SERVICE_NAME])
-        .status();
-
-    for path in [
-        SERVICE_PATH,
-        UDEV_RULES_PATH,
-        MODPROBE_PATH,
-        MODULES_LOAD_PATH,
-        DEFAULT_CONFIG_PATH,
-    ] {
-        match fs::remove_file(path) {
-            Ok(()) => println!("Removed {path}"),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("Failed to remove {path}: {e}").into()),
+    let unit = Path::new(SERVICE_PATH);
+    let unit_contents = systemd_service_contents(SYSTEM_BIN_PATH);
+    let bin_path = match generated_file_matches(unit, &unit_contents)? {
+        Some(true) => Path::new(SYSTEM_BIN_PATH),
+        Some(false)
+            if generated_file_matches(unit, &systemd_service_contents(INSTALL_BIN_PATH))?
+                != Some(true) =>
+        {
+            return Err(
+                format!("Keeping administrator-managed service {SERVICE_PATH}.").into(),
+            );
+        }
+        _ => Path::new(INSTALL_BIN_PATH),
+    };
+    if path_present(unit)? {
+        run_cmd_checked("systemctl", &["disable", "--now", SERVICE_NAME])?;
+    }
+    for (name, contents) in generated_files(bin_path) {
+        let path = Path::new(name);
+        match generated_file_matches(path, &contents)? {
+            Some(true) => {
+                fs::remove_file(path)?;
+                println!("Removed {name}");
+            }
+            Some(false) => println!("Keeping administrator-managed file {name}"),
+            None => {}
         }
     }
-    let _ = fs::remove_dir("/etc/elgato4k");
 
-    let _ = Command::new("systemctl").arg("daemon-reload").status();
-    let _ = Command::new("udevadm")
-        .args(["control", "--reload-rules"])
-        .status();
-
-    println!("Elgato 4K X Plug-and-Play service and rules uninstalled.");
+    run_cmd_checked("systemctl", &["daemon-reload"])?;
+    run_cmd_checked("udevadm", &["control", "--reload-rules"])?;
+    println!("OpenCapture standalone service and rules uninstalled. Capture settings were kept.");
     Ok(())
 }
 
@@ -1109,6 +1251,71 @@ mod tests {
 
         let default_parsed = DaemonConfig::parse(&default_capture_conf_contents()).unwrap();
         assert_eq!(default_parsed, DaemonConfig::default());
+    }
+
+    #[test]
+    fn implicit_config_prefers_native_and_does_not_skip_an_invalid_config() {
+        let root = std::env::temp_dir().join(format!("opencapture-config-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let native = root.join("capture.conf");
+        let legacy = root.join("legacy.conf");
+        assert_eq!(implicit_config_path(&native, &legacy).unwrap(), None);
+
+        fs::write(&legacy, "FPS=120\n").unwrap();
+        assert_eq!(
+            implicit_config_path(&native, &legacy).unwrap(),
+            Some(legacy.as_path())
+        );
+        assert!(
+            load_config_with_overrides(Some(&native), &DaemonConfig::default())
+                .unwrap_err()
+                .to_string()
+                .contains("Failed to read config")
+        );
+        fs::write(&native, "FPS=30\n").unwrap();
+        let path = implicit_config_path(&native, &legacy).unwrap().unwrap();
+        assert_eq!(path, native.as_path());
+        assert_eq!(read_config(path).unwrap().fps, Some(30));
+
+        fs::write(&native, "FPS=broken\n").unwrap();
+        let path = implicit_config_path(&native, &legacy).unwrap().unwrap();
+        assert!(
+            read_config(path)
+                .unwrap_err()
+                .to_string()
+                .contains("Invalid config")
+        );
+        let explicit = load_config_with_overrides(Some(&legacy), &DaemonConfig::default()).unwrap();
+        assert_eq!(explicit.fps, Some(120));
+
+        fs::remove_file(&native).unwrap();
+        fs::remove_file(&legacy).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn implicit_config_keeps_a_dangling_native_link_as_an_error() {
+        let root =
+            std::env::temp_dir().join(format!("opencapture-config-link-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let native = root.join("capture.conf");
+        let legacy = root.join("legacy.conf");
+        std::os::unix::fs::symlink(root.join("absent.conf"), &native).unwrap();
+        fs::write(&legacy, "FPS=120\n").unwrap();
+
+        let path = implicit_config_path(&native, &legacy).unwrap().unwrap();
+        assert_eq!(path, native.as_path());
+        assert!(
+            read_config(path)
+                .unwrap_err()
+                .to_string()
+                .contains("Failed to read config")
+        );
+
+        fs::remove_file(&native).unwrap();
+        fs::remove_file(&legacy).unwrap();
+        fs::remove_dir(root).unwrap();
     }
 
     #[test]

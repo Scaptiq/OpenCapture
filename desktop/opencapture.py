@@ -35,10 +35,12 @@ OBS_LABEL = "Elgato 4K X (Bridge)"
 OBS_HDR_PLUGIN = Path("/usr/lib/obs-modules/plugins/opencapture-hdr.so")
 OBS_HDR_LABEL = "OpenCapture OBS HDR"
 HDR_CONVERSION_LABEL = "OpenCapture HDR Conversion"
-BRIDGE_SERVICE = "elgato4k-capture.service"
+BRIDGE_SERVICE = "opencapture-bridge.service"
+LEGACY_BRIDGE_SERVICE = "elgato4k-capture.service"
 HDR_OBS_SERVICE = "opencapture-hdr-obs.service"
 BRIDGE_UNIT = f"/usr/lib/systemd/system/{BRIDGE_SERVICE}"
 BRIDGE_MODE = Path("/etc/opencapture/bridge-mode.conf")
+CAPTURE_CONFIG = Path("/etc/opencapture/capture.conf")
 LEGACY_CAPTURE_CONFIG = Path("/etc/elgato4k/capture.conf")
 SDR_PREVIEW_LABEL = "OpenCapture SDR Preview"
 HDR_PREVIEW_READY = Path("/run/opencapture-hdr-obs/preview-ready")
@@ -136,7 +138,7 @@ class RecordingVideoCounts:
     repeated_frames: int
 
 
-def configured_capture_preset(service, path=BRIDGE_MODE, legacy_path=LEGACY_CAPTURE_CONFIG):
+def configured_capture_preset(service, path=BRIDGE_MODE, config_path=CAPTURE_CONFIG, legacy_path=LEGACY_CAPTURE_CONFIG):
     fragment = service.get("FragmentPath")
     if fragment != BRIDGE_UNIT or service.get("DropInPaths"):
         return "Custom service" if fragment else "Unavailable"
@@ -171,16 +173,20 @@ def configured_capture_preset(service, path=BRIDGE_MODE, legacy_path=LEGACY_CAPT
             if is_mjpeg and key == "2160p60":
                 key = "2160p60-mjpeg"
     if key in {"auto", "hdr-auto"}:
-        try:
-            legacy = legacy_path.read_text().splitlines()
-        except FileNotFoundError:
-            legacy = []
-        except (OSError, UnicodeError):
-            return "Unavailable"
+        capture_options = []
+        for candidate in (config_path, legacy_path):
+            try:
+                capture_options = candidate.read_text().splitlines()
+                break
+            except FileNotFoundError:
+                if candidate.is_symlink():
+                    return "Unavailable"
+            except (OSError, UnicodeError):
+                return "Unavailable"
         inherited = {"SIZE", "FPS"}
         if key == "auto":
             inherited.add("FORMAT")
-        for line in legacy:
+        for line in capture_options:
             field, _, value = line.partition("=")
             if field.strip().upper() in inherited and value.strip().strip("\"'").strip().lower() != "auto":
                 return "Custom bridge configuration"
@@ -226,12 +232,28 @@ def service_properties(text):
     return dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
 
 
-def obs_diagnostics(kernel, systemd_output, module_path):
+def service_report(output):
     services = {}
-    for block in systemd_output.split("\n\n"):
+    for block in output.split("\n\n"):
         properties = service_properties(block)
         if "Id" in properties:
-            services[properties["Id"]] = properties
+            services.setdefault(properties["Id"], properties)
+    return services
+
+
+def managed_bridge_name(services):
+    # The canonical name and its compatibility alias have the same Id.
+    # A different loaded unit is an administrator's retained legacy bridge.
+    return next(
+        (name for name, status in services.items()
+         if name not in {BRIDGE_SERVICE, HDR_OBS_SERVICE} and status.get("LoadState") != "not-found"),
+        BRIDGE_SERVICE,
+    )
+
+
+def obs_diagnostics(kernel, systemd_output, module_path):
+    services = service_report(systemd_output)
+    bridge_name = managed_bridge_name(services)
 
     def service_status(service):
         status = services.get(service, {})
@@ -247,10 +269,11 @@ def obs_diagnostics(kernel, systemd_output, module_path):
     loaded_module = Path("/sys/module/v4l2loopback")
     has_headers = (Path("/lib/modules") / kernel / "build" / "Makefile").is_file()
     loaded_version = sysfs_text(loaded_module / "version")
-    boot = services.get(BRIDGE_SERVICE, {}).get("UnitFileState") or "Unavailable"
+    boot = services.get(bridge_name, {}).get("UnitFileState") or "Unavailable"
     info = [
-        f"Capture bridge: {service_status(BRIDGE_SERVICE)}",
+        f"Capture bridge: {service_status(bridge_name)}",
         f"Capture bridge at boot: {boot}",
+        f"Capture bridge unit: {bridge_name}",
         f"OBS HDR10 plugin file: {'Installed' if OBS_HDR_PLUGIN.is_file() else 'Unavailable'}",
         f"HDR to SDR service: {service_status(HDR_OBS_SERVICE)}",
     ]
@@ -887,7 +910,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
             kernel = os.uname().release
             reports = {}
             commands = [
-                ("systemd", ["/usr/bin/systemctl", "show", BRIDGE_SERVICE, HDR_OBS_SERVICE,
+                ("systemd", ["/usr/bin/systemctl", "show", BRIDGE_SERVICE, LEGACY_BRIDGE_SERVICE, HDR_OBS_SERVICE,
                              "--property=Id,LoadState,ActiveState,SubState,Result,UnitFileState"]),
                 ("module", ["/usr/bin/modinfo", "-k", kernel, "-F", "filename", "v4l2loopback"]),
             ]
@@ -1011,8 +1034,8 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.bridge_check_after = now + 4
         try:
             process = Gio.Subprocess.new(
-                ["/usr/bin/systemctl", "show", BRIDGE_SERVICE,
-                 "--property=LoadState,ActiveState,SubState,Result,StatusText,FragmentPath,DropInPaths"],
+                ["/usr/bin/systemctl", "show", BRIDGE_SERVICE, LEGACY_BRIDGE_SERVICE,
+                 "--property=Id,LoadState,ActiveState,SubState,Result,StatusText,FragmentPath,DropInPaths"],
                 Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE,
             )
         except GLib.Error:
@@ -1023,7 +1046,8 @@ class CaptureWindow(Gtk.ApplicationWindow):
             self.bridge_check_pending = False
             try:
                 _success, stdout, _stderr = child.communicate_utf8_finish(outcome)
-                self.bridge_state = service_properties(stdout or "")
+                services = service_report(stdout or "")
+                self.bridge_state = services.get(managed_bridge_name(services), {})
             except GLib.Error:
                 self.bridge_state = {}
             self.update_device_preset_label()

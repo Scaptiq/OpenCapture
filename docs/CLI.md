@@ -57,7 +57,14 @@ sudo cp target/release/opencapture-bridge /usr/local/bin/
 sudo opencapture-bridge --install
 ```
 
-> `--install` configures `udev`, `uvcvideo nodrop=0`, `v4l2loopback` (`/dev/video10` labeled `Elgato 4K X (Bridge)`), `/etc/elgato4k/capture.conf`, and `elgato4k-capture.service` so OBS works automatically on boot and hotplug (requires `v4l2loopback-dkms` installed). Remove with `sudo opencapture-bridge --uninstall`.
+The standalone installer configures USB permissions, the loopback driver, and
+`opencapture-bridge.service`. It uses `/etc/opencapture/capture.conf` when
+that file exists, with a fallback to the previous configuration path. Use
+`sudo opencapture-bridge --uninstall` to remove the standalone service and
+rules. The capture settings file is retained.
+
+For Arch and CachyOS, the [OpenCapture package](../README.md#install-on-arch-or-cachyos)
+installs the desktop app and boot-time bridge together.
 
 ### Full-bandwidth 4K X capture
 

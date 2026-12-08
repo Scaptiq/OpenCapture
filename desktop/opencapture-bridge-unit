@@ -1,0 +1,58 @@
+#!/usr/bin/bash
+set -euo pipefail
+
+bridge=opencapture-bridge.service
+legacy=elgato4k-capture.service
+
+case "$#:${1-}" in
+    0:|1:--can-start) ;;
+    *) exit 2 ;;
+esac
+
+if [[ -r /run/opencapture-package/bridge-migration ]]; then
+    IFS= read -r migration < /run/opencapture-package/bridge-migration
+    if [[ $migration == pending || $migration == blocked ]]; then
+        printf 'The OpenCapture bridge migration has not finished.\n' >&2
+        exit 1
+    fi
+fi
+
+details=$(/usr/bin/systemctl show "$legacy" --property=Id,LoadState --no-pager) || {
+    # systemctl may still return the requested properties for an absent unit.
+    if [[ $details != *"LoadState=not-found"* ]]; then
+        exit 1
+    fi
+}
+id=
+load=
+while IFS='=' read -r field value; do
+    case $field in
+        Id) id=$value ;;
+        LoadState) load=$value ;;
+    esac
+done <<< "$details"
+[[ -n $id && -n $load ]] || exit 1
+
+selected=$bridge
+if [[ $id != "$bridge" ]]; then
+    if [[ $load != not-found ]]; then
+        selected=$legacy
+    else
+        # An administrator override may be a dangling symlink.
+        for directory in /etc/systemd/system /run/systemd/system /usr/local/lib/systemd/system; do
+            if [[ -e $directory/$legacy || -L $directory/$legacy ]]; then
+                selected=$legacy
+                break
+            fi
+        done
+    fi
+fi
+
+if [[ ${1-} == --can-start ]]; then
+    if [[ $selected != "$bridge" ]]; then
+        printf 'The existing %s unit manages the OpenCapture bridge.\n' "$legacy" >&2
+        exit 1
+    fi
+else
+    printf '%s\n' "$selected"
+fi
