@@ -265,6 +265,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.hdr_relay = False
         self.record_relay = None
         self.record_hardware = self.record_backend = None
+        self.last_recording_video_counts = None
         self.audio_capture = None
         self.audio_started = self.audio_check_after = 0.0
         self.audio_check_pending = False
@@ -468,6 +469,16 @@ class CaptureWindow(Gtk.ApplicationWindow):
             info.append(f"Preview error: {self._preview_error}")
         if self.audio_error:
             info.append(f"HDMI audio error: {self.audio_error}")
+        counts = self.recording_video_counts() if self.recording else self.last_recording_video_counts
+        if counts is not None:
+            queue_drops, timing_drops, repeats = counts
+            queue = queue_drops if queue_drops is not None else "Unavailable"
+            heading = "Current recording" if self.recording else "Last recording"
+            info.extend((
+                f"{heading} video queue drops: {queue}",
+                f"{heading} timing drops: {timing_drops}",
+                f"{heading} repeated frames: {repeats}",
+            ))
         diagnostics = "\n".join(info)
         area.set_text(diagnostics)
         copy = Gtk.Button(label="Copy diagnostics", halign=Gtk.Align.END)
@@ -1029,6 +1040,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.record_relay = relay_keyframe_time
         self.record_backend = backend
         self.record_hardware = hardware_state
+        self.last_recording_video_counts = None
         suffix = " · Source quality" if relay else ""
         if not relay and not audio:
             suffix = " (video only)"
@@ -1083,7 +1095,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         pipeline = Gst.parse_launch(
             "appsrc name=input is-live=true format=time max-buffers=8"
             " max-bytes=0 leaky-type=downstream"
-            " ! videorate skip-to-first=true max-duplication-time=250000000 ! videoconvert"
+            " ! videorate name=record_rate skip-to-first=true max-duplication-time=250000000 ! videoconvert"
             f" ! {video_encoder}{video_caps} ! queue name=record_video ! mux.video_0"
             f" {muxer} name=mux ! filesink name=file"
             + (" appsrc name=audio is-live=true format=time max-buffers=32"
@@ -1127,6 +1139,16 @@ class CaptureWindow(Gtk.ApplicationWindow):
             self.note.set_label(f"{self.note.get_label()}. {previous_backend} could not start.{recovery}")
         return True
 
+    def recording_video_counts(self):
+        if not self.recording:
+            return None
+        rate = self.recording.get_by_name("record_rate")
+        if not rate:
+            return None
+        source = self.recording.get_by_name("input")
+        queue_drops = source.get_property("dropped") if source.find_property("dropped") else None
+        return queue_drops, rate.get_property("drop"), rate.get_property("duplicate")
+
     def update_record_stats(self, now):
         if self.record_relay and self.record_started is None:
             self.record_started = self.record_relay()
@@ -1142,7 +1164,17 @@ class CaptureWindow(Gtk.ApplicationWindow):
             size = self.record_partial.stat().st_size
         except OSError:
             size = 0
-        self.record_stats.set_label(f"{hours:02d}:{minutes:02d}:{seconds:02d}   {GLib.format_size(size)}")
+        label = f"{hours:02d}:{minutes:02d}:{seconds:02d}   {GLib.format_size(size)}"
+        counts = self.recording_video_counts()
+        if counts is not None:
+            queue_drops, timing_drops, repeats = counts
+            adjustments = (
+                (queue_drops, "queue drops"), (timing_drops, "timing drops"), (repeats, "repeated")
+            )
+            for count, description in adjustments:
+                if count:
+                    label += f"   ·   {count} {description}"
+        self.record_stats.set_label(label)
 
     def stop_recording(self):
         if not self.stop_pending:
@@ -1165,6 +1197,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
 
     def finish_recording(self, error=None):
         self.record_input = self.record_audio = None
+        self.last_recording_video_counts = self.recording_video_counts()
         self.dispose_pipeline(self.recording)
         self.recording = None
         no_keyframe = self.record_relay is not None and self.record_relay() is None

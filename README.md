@@ -37,6 +37,9 @@ Press **Record** to save video and available HDMI audio. The toolbar shows the
 elapsed time and current file size. **Recording settings** lets you choose the
 save folder, video quality, and container for the next recording. SDR uses
 H.264 and HDR10 uses HEVC Main 10. MKV uses Opus audio and MP4 uses AAC audio.
+For local recordings, **Diagnostics** shows video queue drops where GStreamer
+reports them, plus frames dropped or repeated during timing adjustment. The
+counts are available during and after the recording.
 
 On native Linux, OpenCapture automatically tries NVIDIA NVENC or VA-API for
 both SDR and HDR10 recording. On Arch and CachyOS, AMD graphics use the Mesa
