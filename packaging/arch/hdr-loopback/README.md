@@ -7,10 +7,13 @@ colorimetry, and marks the loaded module version with `-opencapture`.
 The companion also adds dedicated loopbacks for HDR conversion and the SDR
 preview so that OpenCapture and OBS can read separately.
 
-Build the companion package with `makepkg` from this directory. Install the
-resulting package through a graphical package manager's local-package installer
-and confirm replacement of the standard `v4l2loopback-dkms` package. Headers
-matching the active kernel are required for DKMS to build the module.
+Download `opencapture-v4l2loopback-dkms-*-any.pkg.tar.zst` from the same
+OpenCapture release as the desktop package. [GitHub Releases](https://github.com/Scaptiq/elgato4k-linux/releases)
+
+Install the file through your graphical package manager and confirm replacement
+of the standard `v4l2loopback-dkms` package. DKMS requires the headers that match
+the active kernel. To build the package from source, run `makepkg` from this
+directory.
 
 Save and close any active captures and restart Linux normally after the
 installation. The running kernel keeps the old module in memory until reboot.

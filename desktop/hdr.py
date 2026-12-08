@@ -1,4 +1,4 @@
-"""HDR10 recording parameters and SDR snapshot conversion."""
+"""Video recording parameters and HDR10 snapshot conversion."""
 
 import os
 import subprocess
@@ -27,23 +27,38 @@ def is_hdr10(caps):
     )
 
 
-def hdr_hardware_encoders(caps):
-    if not is_hdr10(caps):
+def hardware_video_format(hdr):
+    if hdr:
+        return "h265", "P010_10LE", "main-10"
+    return "h264", "NV12", "{high,main,constrained-baseline}"
+
+
+def recording_hardware_encoders(caps):
+    if not caps or not caps.is_fixed():
         return ()
     fields = caps.get_structure(0)
+    if fields.get_name() != "video/x-raw":
+        return ()
     if fields.has_field("mastering-display-info") or fields.has_field("content-light-level"):
-        # Preserve these source values in SEI using the software encoder.
+        # Leave static HDR metadata to the software recording path.
         return ()
 
+    codec, raw_format, profile = hardware_video_format(is_hdr10(caps))
     registry = Gst.Registry.get()
+    nv_encoders = sorted(
+        feature.get_name() for feature in registry.get_feature_list_by_plugin("nvcodec")
+        if isinstance(feature, Gst.ElementFactory)
+        and feature.get_name().startswith(f"nv{codec}device")
+        and feature.get_name().endswith("enc")
+    )
     va_encoders = sorted(
         feature.get_name() for feature in registry.get_feature_list_by_plugin("va")
         if isinstance(feature, Gst.ElementFactory)
-        and feature.get_name().endswith(("h265enc", "h265lpenc"))
+        and feature.get_name().endswith((f"{codec}enc", f"{codec}lpenc"))
     )
     raw = caps.copy()
-    raw.set_value("format", "P010_10LE")
-    encoded_caps = "video/x-h265,profile=main-10,alignment=au"
+    raw.set_value("format", raw_format)
+    encoded_caps = f"video/x-{codec},profile=(string){profile},alignment=au"
     for field in ("width", "height"):
         has_size, size = fields.get_int(field)
         if has_size:
@@ -53,7 +68,7 @@ def hdr_hardware_encoders(caps):
         encoded_caps += f",framerate=(fraction){rate_n}/{rate_d}"
     encoded = Gst.Caps.from_string(encoded_caps)
     candidates = []
-    for name in ("nvh265enc", *va_encoders):
+    for name in (f"nv{codec}enc", *nv_encoders, *va_encoders):
         factory = Gst.ElementFactory.find(name)
         if factory and factory.can_sink_any_caps(raw) and factory.can_src_any_caps(encoded):
             candidates.append(name)

@@ -6,16 +6,18 @@ OpenCapture is an independent project based on [elgato4k-linux](https://github.c
 
 OpenCapture includes a GTK desktop app, a Rust capture engine, hardware controls for the Elgato 4K X and 4K S, and an OBS bridge for the 4K X. The maintenance commands below use the `elgato4k-linux` CLI.
 
-The [Arch/CachyOS package recipe](packaging/arch/PKGBUILD) adds OpenCapture to
-the application menu and enables the bridge at boot. It requires the headers
-that match the running kernel so DKMS can build the loopback module. In CachyOS,
-install the matching kernel headers using a graphical package manager. In
-Octopi, choose **File → Install local package** and select
-`opencapture-*.pkg.tar.zst`. Confirm the transaction and launch OpenCapture
-from the application menu. If you already had the bridge running before the
-upgrade, reboot once to load the new preview device. The package backs up the
-stock files from the legacy CLI installer and preserves the capture settings.
-Device settings use the desktop administrator prompt.
+Download the x86-64 desktop package named
+`opencapture-<version>-<release>-x86_64.pkg.tar.zst` from an OpenCapture
+release. [GitHub Releases](https://github.com/Scaptiq/elgato4k-linux/releases)
+
+In your graphical package manager, install the headers that match the running
+kernel so DKMS can build the loopback module. In Octopi, choose **File →
+Install local package**, select the downloaded desktop package, and confirm the
+transaction. The package adds OpenCapture to the application menu and enables
+the OBS bridge at boot. If the bridge was already running before the upgrade,
+reboot once to load the new preview device. The package backs up the stock files
+from the legacy CLI installer and preserves capture settings. Device settings
+use the desktop administrator prompt.
 
 Use **Device settings** to choose an automatic or fixed capture preset
 for both OpenCapture and OBS. Applying a preset restarts the bridge. Choose
@@ -26,6 +28,12 @@ elapsed time and current file size. **Recording settings** lets you choose the
 save folder, video quality, and container for the next recording. SDR uses
 H.264 and HDR10 uses HEVC Main 10. MKV uses Opus audio and MP4 uses AAC audio.
 
+On native Linux, OpenCapture automatically tries NVIDIA NVENC or VA-API for
+both SDR and HDR10 recording. On Arch and CachyOS, AMD graphics use the Mesa
+VA-API driver (`mesa`) and NVIDIA NVENC uses `nvidia-utils`. If no hardware
+encoder supports the incoming mode, OpenCapture encodes with x264 for SDR or
+x265 for HDR10. The recording profile shows the active encoder.
+
 Use **Snapshot** to save a PNG at the bridge's video resolution, including
 during a recording. **Library** lists recent recordings and snapshots in your
 current save folder and opens them with your default apps. Turn on **Monitor**
@@ -34,28 +42,23 @@ only changes local playback. Press **F11** to enlarge the preview.
 
 ### Capture HDR10 from the 4K X
 
-1. Use your graphical package manager to install the
-   [OpenCapture HDR loopback companion](packaging/arch/hdr-loopback/README.md)
-   and restart Linux.
+1. Download `opencapture-v4l2loopback-dkms-*-any.pkg.tar.zst` from the same
+   OpenCapture release. Install it through **File → Install local package** in
+   Octopi, confirm the replacement of `v4l2loopback-dkms`, and restart Linux.
+   [HDR loopback details](packaging/arch/hdr-loopback/README.md)
 2. Set the HDMI source to HDR10. In **Device settings**, select **Automatic
    HDR10** or a fixed HDR10 preset and apply it. The bridge disables hardware
    tone mapping for HDR10 capture. 4K30, 1440p60, and 1080p120 HDR10 need the
    10 Gbps USB mode. See the [4K X capture format matrix](https://help.elgato.com/hc/en-us/articles/23479175821069-Elgato-Game-Capture-4K-X-Supported-Resolutions-and-Frame-Rates).
 3. Use **Record** to save 10-bit BT.2020/PQ video. The app preview, PNG
    snapshots, and standard OBS bridge use an SDR tone map. The HDR recording
-   keeps the original dynamic range. Mastering display and light-level metadata
-   are preserved when supplied in the input caps. The 4K X bridge currently
+   keeps the original dynamic range. OpenCapture uses x265 to preserve mastering
+   display and light-level metadata when the input supplies it. The 4K X bridge
    labels the P010 signal as PQ based on the selected HDR10 preset.
 
 To use the card's hardware HDR-to-SDR conversion, select an SDR preset and
 apply **HDR to SDR tone mapping · On**. An applied device setting restarts the
 system bridge and can interrupt preview and OBS.
-
-On native Linux, OpenCapture can use NVIDIA NVENC or VA-API for HDR10 encoding.
-The installed driver must expose a HEVC Main 10 encoder for the incoming mode.
-AMD graphics use the Mesa VA-API driver on Arch and CachyOS. When the hardware
-path does not support the signal or its HDR metadata, OpenCapture uses x265.
-The recording profile shows which encoder is active.
 
 For a VMware test with the 4K X connected to the Windows host, OBS can send
 HEVC Main 10 and AAC in MPEG-TS to UDP port 24581 on the guest's VMnet address.
@@ -125,7 +128,7 @@ after a reconnect separately.
 
 > **Note:** The 4K X changes its PID depending on the active USB speed mode. If your device shows a different PID than expected, it's likely in a different speed mode. Use `--usb-speed` to switch modes.
 
-## Installation
+## CLI installation
 
 ### Prerequisites
 

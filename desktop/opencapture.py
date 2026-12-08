@@ -13,7 +13,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Gst", "1.0")
 from gi.repository import Gio, GLib, Gst, Gtk, Pango
 
-from hdr import encoder_options, hdr_colorimetry, hdr_hardware_encoders, is_hdr10
+from hdr import encoder_options, hardware_video_format, hdr_colorimetry, is_hdr10, recording_hardware_encoders
 from recordings import show_recordings
 from snapshot import save_snapshot
 from workspace import CSS, build_workspace
@@ -749,7 +749,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
             if is_hdr10(caps) and HDR_RELAY_READY.is_file():
                 self.begin_recording(caps, destination, quantizer, relay=True)
             else:
-                self.start_raw_recording(caps, destination, quantizer, hdr_hardware_encoders(caps))
+                self.start_raw_recording(caps, destination, quantizer, recording_hardware_encoders(caps))
         except (GLib.Error, RuntimeError) as err:
             self.note.set_label(f"Recording could not start. {err}")
 
@@ -778,7 +778,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         else:
             pipeline, source, audio, origin = self.raw_recording_pipeline(caps, muxer, container, quantizer, hardware)
             if hardware:
-                backend = "NVIDIA NVENC" if hardware == "nvh265enc" else "VA-API"
+                backend = "NVIDIA NVENC" if hardware.startswith("nv") else "VA-API"
                 output_started = Event()
                 hardware_state = (remaining, quantizer, output_started)
 
@@ -789,8 +789,8 @@ class CaptureWindow(Gtk.ApplicationWindow):
                 pipeline.get_by_name("record_video").get_static_pad("src").add_probe(
                     Gst.PadProbeType.BUFFER, first_video
                 )
-            elif is_hdr10(caps):
-                backend = "CPU x265"
+            else:
+                backend = "CPU x265" if is_hdr10(caps) else "CPU x264"
         pipeline.get_by_name("file").set_property("location", str(partial))
         try:
             self.watch(pipeline)
@@ -832,17 +832,22 @@ class CaptureWindow(Gtk.ApplicationWindow):
         )
         hdr = is_hdr10(caps)
         if hardware:
-            color = hdr_colorimetry(caps)
+            codec, raw_format, profile = hardware_video_format(hdr)
+            input_caps = f"video/x-raw,format={raw_format}"
+            if hdr:
+                color = hdr_colorimetry(caps)
+                input_caps += f",colorimetry=(string){color}"
+            nvenc = hardware.startswith("nv")
             options = (
                 "preset=p4 rc-mode=constqp bframes=0 zerolatency=true"
-                f" qp-const-i={quantizer} qp-const-p={quantizer}" if hardware == "nvh265enc" else
+                f" qp-const-i={quantizer} qp-const-p={quantizer}" if nvenc else
                 f"rate-control=cqp b-frames=0 qpi={quantizer} qpp={quantizer}"
             )
             video_encoder = (
-                f'video/x-raw,format=P010_10LE,colorimetry=(string){color} ! {hardware} {options}'
-                " ! video/x-h265,profile=main-10,alignment=au ! h265parse"
+                f"{input_caps} ! {hardware} {options}"
+                f" ! video/x-{codec},profile=(string){profile},alignment=au ! {codec}parse"
             )
-            if hardware != "nvh265enc":
+            if hdr and not nvenc:
                 # VA-API may omit color description in the SPS. Write it into the file container.
                 video_encoder += f" ! capssetter caps=video/x-h265,colorimetry=(string){color}"
         elif hdr:
