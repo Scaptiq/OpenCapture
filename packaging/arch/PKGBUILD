@@ -1,7 +1,7 @@
 # Build from a full OpenCapture checkout.
 pkgname=opencapture
 pkgver=0.1.0
-pkgrel=28
+pkgrel=29
 pkgdesc='Desktop HDMI capture and independent OBS bridge for the Elgato 4K X'
 arch=('x86_64')
 url='https://github.com/Scaptiq/OpenCapture'
@@ -52,6 +52,8 @@ package() {
         "$pkgdir/usr/share/polkit-1/actions/io.github.scaptiq.OpenCapture.policy"
     install -Dm644 "$project/desktop/io.github.scaptiq.OpenCapture.desktop" \
         "$pkgdir/usr/share/applications/io.github.scaptiq.OpenCapture.desktop"
+    install -Dm644 "$project/docs/assets/opencapture.svg" \
+        "$pkgdir/usr/share/icons/hicolor/scalable/apps/io.github.scaptiq.OpenCapture.svg"
     install -Dm644 "$startdir/elgato4k-capture.service" "$pkgdir/usr/lib/systemd/system/elgato4k-capture.service"
     install -Dm644 "$startdir/opencapture-hdr-obs.service" "$pkgdir/usr/lib/systemd/system/opencapture-hdr-obs.service"
     install -Dm644 "$startdir/opencapture-loopback.conf" "$pkgdir/usr/lib/modprobe.d/opencapture-loopback.conf"

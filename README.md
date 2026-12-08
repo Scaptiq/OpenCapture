@@ -38,10 +38,15 @@ loopback driver.
    **opencapture-arch** from its artifacts. Extract the
    `opencapture-<version>-<release>-x86_64.pkg.tar.zst` file.
    [GitHub builds](https://github.com/Scaptiq/OpenCapture/actions/workflows/release.yml)
-2. In Octopi, install the kernel headers that match your running kernel. Use
-   **File &rarr; Install local package** to install the OpenCapture file.
-   Confirm replacement of any existing v4l2loopback DKMS package when prompted.
-3. Restart Linux to load the driver built by DKMS, then open **OpenCapture**
+2. Open **Octopi** and install the kernel headers that match your running
+   kernel. On CachyOS, you can get Octopi from Shelly.
+3. If Octopi lists a separately installed **opencapture-v4l2loopback-dkms**
+   or **v4l2loopback-dkms**, select it for removal. If an older OpenCapture
+   installation depends on that package, select **opencapture** as well.
+   Right-click the selection, choose **Remove**, then **Apply** and **Yes**.
+4. Choose **File &rarr; Install local package…**, select the extracted
+   OpenCapture file, and choose **Yes**.
+5. Restart Linux to load the driver built by DKMS, then open **OpenCapture**
    from the application menu.
 
 HDMI audio uses the desktop session's existing PulseAudio or PipeWire
