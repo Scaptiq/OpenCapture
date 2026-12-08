@@ -68,6 +68,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         super().__init__(application=app, title="OpenCapture")
         self.set_default_size(1120, 760)
         self.preview = self.recording = self.record_input = self.record_audio = None
+        self.record_origin = 0
         self.device = self.audio = self.destination = None
         self.stop_pending = self.close_pending = False
         self.control_pending = False
@@ -261,8 +262,18 @@ class CaptureWindow(Gtk.ApplicationWindow):
             self.last_audio = time.monotonic()
         source = getattr(self, target)
         if sample and source:
-            buffer = sample.get_buffer().copy()
-            buffer.pts = buffer.dts = Gst.CLOCK_TIME_NONE
+            incoming = sample.get_buffer()
+            segment = sample.get_segment()
+            pts = Gst.CLOCK_TIME_NONE
+            if segment and incoming.pts != Gst.CLOCK_TIME_NONE:
+                pts = segment.to_running_time(Gst.Format.TIME, incoming.pts)
+            if pts == Gst.CLOCK_TIME_NONE:
+                pts = sink.get_current_running_time()
+            if pts == Gst.CLOCK_TIME_NONE or pts < self.record_origin:
+                return Gst.FlowReturn.OK
+            buffer = incoming.copy()
+            buffer.pts = pts - self.record_origin
+            buffer.dts = Gst.CLOCK_TIME_NONE
             source.emit("push-buffer", buffer)
         return Gst.FlowReturn.OK
 
@@ -356,12 +367,12 @@ class CaptureWindow(Gtk.ApplicationWindow):
                 audio_caps = audio_frames.get_static_pad("sink").get_current_caps()
             destination = self.folder / f"Capture-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}.mkv"
             pipeline = Gst.parse_launch(
-                "appsrc name=input is-live=true format=time do-timestamp=true max-buffers=8"
+                "appsrc name=input is-live=true format=time max-buffers=8"
                 " max-bytes=0 leaky-type=downstream ! videoconvert"
                 " ! video/x-raw,format=I420 ! x264enc speed-preset=ultrafast tune=zerolatency"
                 " ! h264parse ! queue ! mux.video_0"
                 " matroskamux name=mux ! filesink name=file"
-                + (" appsrc name=audio is-live=true format=time do-timestamp=true max-buffers=32"
+                + (" appsrc name=audio is-live=true format=time max-buffers=32"
                    " max-bytes=0 leaky-type=downstream ! audioconvert ! opusenc ! queue ! mux.audio_0"
                    if audio_caps else "")
             )
@@ -371,11 +382,15 @@ class CaptureWindow(Gtk.ApplicationWindow):
             audio = pipeline.get_by_name("audio")
             if audio:
                 audio.set_property("caps", audio_caps)
+            origin = self.preview.get_current_running_time()
+            if origin == Gst.CLOCK_TIME_NONE:
+                raise RuntimeError("Wait until the preview clock is running.")
             self.watch(pipeline)
         except (GLib.Error, RuntimeError) as err:
             self.note.set_label(f"Recording could not start. {err}")
             return
         self.destination, self.recording = destination, pipeline
+        self.record_origin = origin
         self.record_input = source
         self.record_audio = audio
         self.note.set_label(f"Recording {destination.name}" + ("" if audio else " (video only)"))
