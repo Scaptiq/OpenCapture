@@ -22,6 +22,8 @@ enum CliError {
     },
     /// A required CLI argument value is missing.
     MissingArgumentValue(String),
+    DeviceSelectorPosition,
+    DeviceSelectorNeedsCommand,
 }
 
 impl fmt::Display for CliError {
@@ -32,6 +34,12 @@ impl fmt::Display for CliError {
             }
             Self::MissingArgumentValue(arg) => {
                 write!(f, "{} requires a value", arg)
+            }
+            Self::DeviceSelectorPosition => {
+                write!(f, "Use --device <4k-x|4k-s> once, before the command")
+            }
+            Self::DeviceSelectorNeedsCommand => {
+                write!(f, "--device requires a status, firmware, or settings command")
             }
         }
     }
@@ -380,9 +388,7 @@ fn parse_daemon_args(
     Ok((config_path, overrides))
 }
 
-fn parse_device_selector(
-    args: &[String],
-) -> Result<(Option<DeviceModel>, &[String]), Box<dyn std::error::Error>> {
+fn parse_device_selector(args: &[String]) -> Result<(Option<DeviceModel>, &[String]), CliError> {
     let (model, remaining) = match args {
         [option, value, remaining @ ..] if option == "--device" => {
             let model = match value.as_str() {
@@ -393,14 +399,13 @@ fn parse_device_selector(
                         arg: "--device",
                         value: value.clone(),
                         valid: "4k-x, 4k-s",
-                    }
-                    .into());
+                    });
                 }
             };
             (Some(model), remaining)
         }
         [option] if option == "--device" => {
-            return Err(CliError::MissingArgumentValue(option.clone()).into());
+            return Err(CliError::MissingArgumentValue(option.clone()));
         }
         _ => (None, args),
     };
@@ -409,7 +414,7 @@ fn parse_device_selector(
         .iter()
         .any(|arg| arg == "--device" || arg.starts_with("--device="))
     {
-        return Err("Use --device <4k-x|4k-s> once, before the command".into());
+        return Err(CliError::DeviceSelectorPosition);
     }
     if model.is_some()
         && (remaining.is_empty()
@@ -420,7 +425,7 @@ fn parse_device_selector(
                 )
             }))
     {
-        return Err("--device requires a status, firmware, or settings command".into());
+        return Err(CliError::DeviceSelectorNeedsCommand);
     }
     Ok((model, remaining))
 }
