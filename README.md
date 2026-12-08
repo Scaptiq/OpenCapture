@@ -27,12 +27,13 @@ The system bridge starts at boot so OBS can receive video with OpenCapture close
 Hardware encoding uses Mesa VA-API on supported AMD GPUs or NVENC on supported
 NVIDIA GPUs. If the hardware encoder fails to start or stalls before its first
 frame, OpenCapture can retry using x264 for SDR or x265 for HDR10. The recording
-panel shows the current encoder during capture.
+panel shows the current encoder during capture. If the CPU cannot keep up with
+4K HDR10, the recording keeps the source timestamps and can have a variable frame rate.
 
 ## Install on Arch or CachyOS
 
-One OpenCapture package includes the desktop app, the OBS bridge, and the HDR
-loopback driver.
+One OpenCapture package installs the desktop app, device controls, diagnostics,
+the boot-time OBS bridge, and the HDR loopback driver.
 
 1. Open a successful **Release** workflow run and download
    **opencapture-arch** from its artifacts. Extract the

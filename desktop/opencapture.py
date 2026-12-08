@@ -4,6 +4,7 @@
 from dataclasses import dataclass
 from pathlib import Path
 import json
+import os
 import re
 from threading import Event, Lock, Thread
 import time
@@ -1217,6 +1218,8 @@ class CaptureWindow(Gtk.ApplicationWindow):
             if container == "mp4" else "opusenc perfect-timestamp=true"
         )
         hdr = is_hdr10(caps)
+        rate_options = "skip-to-first=true max-duplication-time=250000000"
+        converter = "videoconvert"
         if hardware:
             codec, raw_format, profile = hardware_video_format(hdr)
             input_caps = f"video/x-raw,format={raw_format}"
@@ -1237,6 +1240,13 @@ class CaptureWindow(Gtk.ApplicationWindow):
                 # VA-API may omit color description in the SPS. Write it into the file container.
                 video_encoder += f" ! capssetter caps=video/x-h265,colorimetry=(string){color}"
         elif hdr:
+            has_width, width = caps.get_structure(0).get_int("width")
+            if has_width and width >= 3840:
+                # Preserve source timing without spending encoder time filling gaps.
+                rate_options = "skip-to-first=true drop-only=true"
+                cpu_count = getattr(os, "process_cpu_count", os.cpu_count)() or 1
+                if cpu_count >= 8:
+                    converter += " n-threads=4"
             video_encoder = (
                 "video/x-raw,format=I420_10LE ! x265enc name=video_encoder speed-preset=ultrafast"
                 " tune=zerolatency ! video/x-h265,profile=main-10 ! h265parse"
@@ -1250,7 +1260,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         pipeline = Gst.parse_launch(
             "appsrc name=input is-live=true format=time max-buffers=8"
             " max-bytes=0 leaky-type=downstream"
-            " ! videorate name=record_rate skip-to-first=true max-duplication-time=250000000 ! videoconvert"
+            f" ! videorate name=record_rate {rate_options} ! {converter}"
             f" ! {video_encoder}{video_caps} ! queue name=record_video"
             " ! identity name=mux_video_counter signal-handoffs=false ! mux.video_0"
             f" {muxer} name=mux ! filesink name=file"
