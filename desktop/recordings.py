@@ -1,31 +1,43 @@
-"""List completed captures and recover playable partial recordings."""
+"""Open captures, recover partial recordings, and export HDR clips to SDR."""
 
 from datetime import datetime
 from heapq import nlargest
+import json
 import os
 from pathlib import Path
 import re
 import stat
 import subprocess
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Lock, Thread
 
 import gi
 
 gi.require_version("Gtk", "4.0")
 from gi.repository import Gio, GLib, Gtk, Pango
 
+from hdr import HDR_TO_SDR
+
 
 _CAPTURE_NAME = re.compile(
     r"(?P<kind>Capture|Snapshot)-(?P<timestamp>\d{8}-\d{6})-[0-9a-f]{8}"
-    r"(?P<recovered>-recovered)?\.(?P<extension>mkv|mp4|png)(?P<partial>\.partial)?"
+    r"(?P<recovered>-recovered)?(?P<sdr>-sdr)?\.(?P<extension>mkv|mp4|png)(?P<partial>\.partial)?"
 )
 _RECENT_LIMIT = 40
+_EXPORT_LOCK = Lock()
+_EXPORT_FILTER = (
+    f"{HDR_TO_SDR},sidedata=mode=delete:type=MASTERING_DISPLAY_METADATA,"
+    "sidedata=mode=delete:type=CONTENT_LIGHT_LEVEL"
+)
 
 
 def _recovery_target(path):
     capture = path.with_suffix("")
     return capture.with_stem(f"{capture.stem}-recovered")
+
+
+def _export_target(path):
+    return path.with_suffix(".mp4").with_stem(path.stem + "-sdr")
 
 
 def _active_partial(parent):
@@ -41,6 +53,8 @@ def _recent_captures(folder, active=None):
                     continue
                 extension = match["extension"]
                 if (match["kind"] == "Snapshot") != (extension == "png"):
+                    continue
+                if match["sdr"] and (extension != "mp4" or match["partial"]):
                     continue
                 path = Path(entry.path)
                 if match["partial"]:
@@ -59,22 +73,38 @@ def _recent_captures(folder, active=None):
         return nlargest(_RECENT_LIMIT, captures(), key=lambda item: (item[0], item[1], item[2].name))
 
 
+def _open_recording(path):
+    options = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    return os.fdopen(os.open(path, options), "rb")
+
+
+def _recording_input(source, extension):
+    demuxer = "mov" if extension == ".mp4" else "matroska"
+    # Give FFmpeg the checked file, even if its directory entry is moved.
+    return ["-f", demuxer, "-protocol_whitelist", "file", "-i", f"/proc/self/fd/{source.fileno()}"]
+
+
+def _check_video(path):
+    checked = subprocess.run(
+        ["/usr/bin/ffmpeg", "-v", "error", "-nostdin", "-abort_on", "empty_output",
+         "-i", str(path), "-map", "0:v:0", "-frames:v", "1", "-f", "null", "-"],
+        capture_output=True,
+    )
+    return checked.returncode == 0
+
+
 def _recover_recording(path):
     destination = _recovery_target(path)
-    demuxer = "mov" if destination.suffix == ".mp4" else "matroska"
-    options = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-    with os.fdopen(os.open(path, options), "rb") as source, TemporaryDirectory(
+    with _open_recording(path) as source, TemporaryDirectory(
         dir=path.parent, prefix=".opencapture-recovery-"
     ) as working:
         initial = os.fstat(source.fileno())
         if not stat.S_ISREG(initial.st_mode) or not initial.st_size:
             raise RuntimeError("The partial recording is empty or unavailable.")
-        # Give FFmpeg the checked file, even if its directory entry is moved.
-        source_ref = f"/proc/self/fd/{source.fileno()}"
         candidate = Path(working) / destination.name
         remux = subprocess.run(
-            ["/usr/bin/ffmpeg", "-v", "error", "-nostdin", "-n", "-f", demuxer,
-             "-protocol_whitelist", "file", "-i", source_ref,
+            ["/usr/bin/ffmpeg", "-v", "error", "-nostdin", "-n",
+             *_recording_input(source, destination.suffix),
              "-map", "0:v:0", "-map", "0:a?", "-c", "copy", str(candidate)],
             pass_fds=(source.fileno(),), capture_output=True, text=True, errors="replace",
         )
@@ -85,12 +115,7 @@ def _recover_recording(path):
         final = os.fstat(source.fileno())
         if (initial.st_size, initial.st_mtime_ns) != (final.st_size, final.st_mtime_ns):
             raise RuntimeError("The file changed during recovery. Stop recording before trying again.")
-        checked = subprocess.run(
-            ["/usr/bin/ffmpeg", "-v", "error", "-nostdin", "-abort_on", "empty_output", "-i", str(candidate),
-             "-map", "0:v:0", "-frames:v", "1", "-f", "null", "-"],
-            capture_output=True,
-        )
-        if checked.returncode:
+        if not _check_video(candidate):
             raise RuntimeError("No playable video was found in the partial recording.")
         recovered_size = candidate.stat().st_size
         Gio.File.new_for_path(str(candidate)).move(
@@ -99,12 +124,87 @@ def _recover_recording(path):
     return destination, recovered_size
 
 
+def _recording_is_hdr10(source, extension):
+    try:
+        probe = subprocess.run(
+            ["/usr/bin/ffprobe", "-v", "error", *_recording_input(source, extension),
+             "-select_streams", "v:0", "-show_entries",
+             "stream=color_primaries,color_transfer,color_space", "-of", "json"],
+            pass_fds=(source.fileno(),), capture_output=True, check=True, timeout=5,
+        )
+        streams = json.loads(probe.stdout).get("streams", [])
+    except (subprocess.SubprocessError, ValueError):
+        return False
+    if not streams:
+        return False
+    video = streams[0]
+    return (
+        video.get("color_transfer") == "smpte2084"
+        and video.get("color_primaries") == "bt2020"
+        and video.get("color_space") in {"bt2020nc", "bt2020c"}
+    )
+
+
+def _can_export(path):
+    if (path.suffix not in {".mp4", ".mkv"} or path.stem.endswith("-sdr")
+            or os.path.lexists(_export_target(path))):
+        return False
+    try:
+        with _open_recording(path) as source:
+            return (stat.S_ISREG(os.fstat(source.fileno()).st_mode)
+                    and _recording_is_hdr10(source, path.suffix))
+    except OSError:
+        return False
+
+
+def _export_sdr(path):
+    destination = _export_target(path)
+    if os.path.lexists(destination):
+        raise RuntimeError("An SDR copy already exists beside this recording.")
+    with _open_recording(path) as source, TemporaryDirectory(
+        dir=path.parent, prefix=".opencapture-export-"
+    ) as working:
+        initial = os.fstat(source.fileno())
+        if not stat.S_ISREG(initial.st_mode) or not _recording_is_hdr10(source, path.suffix):
+            raise RuntimeError("This file is not a readable HDR10 recording.")
+        candidate = Path(working) / destination.name
+        encoded = subprocess.run(
+            ["/usr/bin/nice", "-n", "10", "/usr/bin/ffmpeg",
+             "-v", "error", "-nostdin", "-n", "-xerror", "-abort_on", "empty_output",
+             "-copyts", "-start_at_zero", "-filter_threads", "2",
+             *_recording_input(source, path.suffix),
+             "-map", "0:v:0", "-map", "0:a?", "-vf", _EXPORT_FILTER,
+             "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-threads:v", "4",
+             "-fps_mode:v", "passthrough", "-enc_time_base:v", "demux",
+             "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv",
+             "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(candidate)],
+            pass_fds=(source.fileno(),), capture_output=True,
+        )
+        if encoded.returncode or not _check_video(candidate):
+            raise RuntimeError("Could not export a playable SDR copy. Check the recording and available disk space.")
+        final = os.fstat(source.fileno())
+        if (initial.st_size, initial.st_mtime_ns) != (final.st_size, final.st_mtime_ns):
+            raise RuntimeError("The recording changed during export. Try again after it has finished saving.")
+        size = candidate.stat().st_size
+        moved = subprocess.run(
+            ["/usr/bin/mv", "--update=none-fail", "--no-target-directory", "--no-copy",
+             "--", str(candidate), str(destination)],
+            capture_output=True,
+        )
+        if moved.returncode:
+            if os.path.lexists(destination):
+                raise RuntimeError("An SDR copy already exists beside this recording.")
+            raise RuntimeError("Could not save an SDR copy in the capture folder.")
+    return destination, size
+
+
 class _CaptureLibrary(Gtk.Window):
     def __init__(self, parent, folder):
         super().__init__(title="Capture library", transient_for=parent, destroy_with_parent=True)
         self.folder = Path(folder)
         self.active_at_open = _active_partial(parent)
         self.closed = False
+        self.rows = {}
         self.set_default_size(620, 420)
         self.connect("close-request", self._closing)
 
@@ -156,6 +256,26 @@ class _CaptureLibrary(Gtk.Window):
             GLib.idle_add(self._loaded, [], error.strerror or str(error))
         else:
             GLib.idle_add(self._loaded, items, None)
+            for created, _mtime, path, _size in items:
+                if self.closed:
+                    break
+                self._discover_export(created, path)
+
+    def _discover_export(self, created, path):
+        if _can_export(path):
+            GLib.idle_add(self._show_export, created, path)
+
+    def _show_export(self, created, path):
+        row = self.rows.get(path)
+        if self.closed or row is None:
+            return GLib.SOURCE_REMOVE
+        button = Gtk.Button(label="Export SDR copy", valign=Gtk.Align.CENTER)
+        button.set_tooltip_text(f"Export SDR copy · {path.name}")
+        button.update_property([Gtk.AccessibleProperty.LABEL], [f"Export SDR copy · {path.name}"])
+        button.connect("clicked", lambda _button: self._save_copy(row, button, created, path, recover=False))
+        line = row.get_child()
+        line.insert_child_after(button, line.get_last_child().get_prev_sibling())
+        return GLib.SOURCE_REMOVE
 
     def _loaded(self, items, error):
         if self.closed:
@@ -195,43 +315,58 @@ class _CaptureLibrary(Gtk.Window):
         button.set_tooltip_text(f"{action} · {path.name}")
         button.update_property([Gtk.AccessibleProperty.LABEL], [f"{action} · {path.name}"])
         if partial:
-            button.connect("clicked", lambda _button: self._recover(row, button, created, path))
+            button.connect("clicked", lambda _button: self._save_copy(row, button, created, path, recover=True))
         else:
             button.connect("clicked", lambda _button: self._open(path))
         line.append(button)
+        self.rows[path] = row
         return row
 
-    def _recover(self, row, button, created, path):
-        if path == _active_partial(self.get_transient_for()):
+    def _save_copy(self, row, button, created, path, *, recover):
+        if recover and path == _active_partial(self.get_transient_for()):
             self._show_error("Stop recording before recovering this file.")
             return
+        if not recover and not _EXPORT_LOCK.acquire(blocking=False):
+            self._show_error("Wait for the current SDR export to finish.")
+            return
+        action = button.get_label()
         self.error.set_visible(False)
-        button.set_label("Recovering…")
+        button.set_label("Recovering…" if recover else "Exporting…")
         button.set_sensitive(False)
 
-        def finish(recovered, error):
+        def finish(result, error):
             if self.closed:
                 return GLib.SOURCE_REMOVE
             if error:
                 self._show_error(error)
-                button.set_label("Recover copy")
+                button.set_label(action)
                 button.set_sensitive(True)
             else:
-                destination, size = recovered
+                destination, size = result
                 position = row.get_index()
-                self.listing.remove(row)
+                if recover:
+                    self.listing.remove(row)
+                    del self.rows[path]
+                else:
+                    row.get_child().remove(button)
+                    position += 1
                 self.listing.insert(self._row(created, destination, size), position)
             return GLib.SOURCE_REMOVE
 
-        def recover():
+        def save():
             try:
-                recovered = _recover_recording(path)
+                result = _recover_recording(path) if recover else _export_sdr(path)
             except (OSError, RuntimeError, GLib.Error) as error:
                 GLib.idle_add(finish, None, str(error))
             else:
-                GLib.idle_add(finish, recovered, None)
+                GLib.idle_add(finish, result, None)
+                if recover:
+                    self._discover_export(created, result[0])
+            finally:
+                if not recover:
+                    _EXPORT_LOCK.release()
 
-        Thread(target=recover, name="opencapture-recovery").start()
+        Thread(target=save, name="opencapture-recovery" if recover else "opencapture-export").start()
 
     def _show_error(self, message):
         self.error.set_label(message)

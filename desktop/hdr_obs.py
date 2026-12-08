@@ -14,7 +14,7 @@ import gi
 gi.require_version("Gst", "1.0")
 from gi.repository import GLib, Gst
 
-from hdr import HDR_TO_LINEAR
+from hdr import HDR_TO_SDR
 
 
 V4L2 = Path("/sys/class/video4linux")
@@ -22,10 +22,6 @@ HDR_LABEL = "OpenCapture HDR Conversion"
 OBS_LABEL = "Elgato 4K X (Bridge)"
 PREVIEW_LABEL = "OpenCapture SDR Preview"
 MODE_PATTERN = re.compile(r"P010:(\d+)x(\d+)@(\d+(?:/\d+)?)")
-FILTER = (
-    f"{HDR_TO_LINEAR},tonemap=hable:desat=2:peak=40,"
-    "zscale=primaries=bt709:transfer=bt709:matrix=bt709:range=limited,format=yuv420p"
-)
 
 
 @dataclass(frozen=True)
@@ -92,7 +88,7 @@ def publish(feed, ready):
         "-video_size", f"{feed.width}x{feed.height}", "-framerate", fps,
         "-colorspace", "bt2020nc", "-color_primaries", "bt2020",
         "-color_trc", "smpte2084", "-color_range", "tv", "-i", "pipe:0",
-        "-vf", FILTER, "-pix_fmt", "yuv420p", "-threads:v", "1", "-f", "rawvideo", "pipe:1",
+        "-vf", HDR_TO_SDR, "-pix_fmt", "yuv420p", "-threads:v", "1", "-f", "rawvideo", "pipe:1",
     ]
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as conversion:
         input_pipeline = output_pipeline = None

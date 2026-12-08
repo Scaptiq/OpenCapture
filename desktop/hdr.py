@@ -11,6 +11,10 @@ from gi.repository import Gst, GstVideo
 
 FULL_RANGE = getattr(GstVideo.VideoColorRange, "0_255")
 HDR_TO_LINEAR = "zscale=transfer=linear:npl=100,format=gbrpf32le"
+HDR_TO_SDR = (
+    f"{HDR_TO_LINEAR},tonemap=hable:desat=2:peak=40,"
+    "zscale=primaries=bt709:transfer=bt709:matrix=bt709:range=limited,format=yuv420p"
+)
 
 def is_hdr10(caps):
     if not caps or not caps.is_fixed():

@@ -37,8 +37,9 @@ recording keeps the source timestamps and can have a variable frame rate.
 
 ## Install on Arch or CachyOS
 
-One OpenCapture package installs the desktop app, device controls, diagnostics,
-the boot-time OBS bridge, and the HDR loopback driver.
+One OpenCapture package installs and updates the desktop app with its capture
+library and HDR tools, device controls, diagnostics, the boot-time OBS bridge,
+and the HDR loopback driver.
 
 1. Open the current preview and download the `opencapture-<version>-<release>-x86_64.pkg.tar.zst`
    file under **Assets**. [OpenCapture releases](https://github.com/Scaptiq/OpenCapture/releases)
@@ -110,6 +111,9 @@ three views so you can share a setup or capture problem.
    a 10 Gbps USB link.
 2. Record in OpenCapture to keep the 10-bit BT.2020/PQ video. The app preview,
    PNG snapshots, and standard OBS bridge use an SDR tone map.
+3. To share an SDR version, open **Library** and select **Export SDR copy** on
+   an HDR10 recording. The new MP4 keeps the source resolution, frame timing
+   and audio. OpenCapture saves it next to the original.
 
 For the capture card's own HDR-to-SDR conversion, use an SDR preset and set
 **HDR to SDR tone mapping** to **On** in Device settings.
