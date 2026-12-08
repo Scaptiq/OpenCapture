@@ -13,6 +13,7 @@ case "$#:${1-}:${2-}" in
     2:capture-mode:hdr-auto|2:capture-mode:hdr-720p120|2:capture-mode:hdr-1080p60|2:capture-mode:hdr-1080p120|2:capture-mode:hdr-1440p30|2:capture-mode:hdr-1440p60|2:capture-mode:hdr-2160p30) ;;
     2:hdmi-range:auto|2:hdmi-range:expand|2:hdmi-range:shrink) ;;
     2:edid-source:display|2:edid-source:merged|2:edid-source:internal) ;;
+    2:custom-edid:on|2:custom-edid:off) ;;
     2:hdr-map:on|2:hdr-map:off) ;;
     2:usb-speed:5g|2:usb-speed:10g) ;;
     *) printf 'Unsupported capture setting.\n' >&2; exit 2 ;;

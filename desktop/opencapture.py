@@ -78,6 +78,8 @@ DEVICE_ACTIONS = (
     ("EDID · Passthrough display", ("edid-source", "display")),
     ("EDID · Merged", ("edid-source", "merged")),
     ("EDID · Internal", ("edid-source", "internal")),
+    ("Custom EDID preset · On", ("custom-edid", "on")),
+    ("Custom EDID preset · Off", ("custom-edid", "off")),
     ("HDR to SDR tone mapping · On", ("hdr-map", "on")),
     ("HDR to SDR tone mapping · Off", ("hdr-map", "off")),
     ("USB mode · 5 Gbps", ("usb-speed", "5g")),

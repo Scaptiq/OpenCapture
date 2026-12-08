@@ -20,7 +20,7 @@ The system bridge starts at boot so OBS can receive video with OpenCapture close
 | --- | --- |
 | Preview | Live picture, HDMI audio meter, playback monitoring, fullscreen, and PNG snapshots |
 | Record | H.264 SDR or HEVC Main 10 HDR in MKV or MP4, with HDMI audio and a local recording library |
-| Configure | Select capture presets, HDMI range, EDID source, hardware tone mapping, or USB speed |
+| Configure | Select capture presets, HDMI range, EDID source, hardware tone mapping, or USB speed. Enable or disable the 4K X's custom EDID preset. |
 | Diagnose | See the USB link, selected preset, incoming frame rate, and recording frame adjustments |
 | Use OBS | Capture from the independent **Elgato 4K X (Bridge)** V4L2 source |
 
