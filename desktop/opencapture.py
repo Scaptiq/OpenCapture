@@ -431,6 +431,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.snapshot_busy = False
         self.monitor_pipeline = None
         self.monitor_input = None
+        self.monitor_save_source = 0
         self.closed = False
         videos = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_VIDEOS)
         self.folder = Path(videos) if videos and Path(videos).is_dir() else Path.home()
@@ -495,6 +496,9 @@ class CaptureWindow(Gtk.ApplicationWindow):
             audio = data.get("include_hdmi_audio")
             if isinstance(audio, bool):
                 self.include_hdmi_audio = audio
+            volume = data.get("monitor_volume")
+            if type(volume) is int and 0 <= volume <= 100:
+                self.listen_level = volume
             preview_rate = data.get("preview_rate")
             if isinstance(preview_rate, int) and preview_rate in PREVIEW_RATES:
                 self.preview_rate = preview_rate
@@ -510,6 +514,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
                 "folder": str(self.folder), "container": self.container, "quality": self.quality,
                 "encoder": self.encoder,
                 "include_hdmi_audio": self.include_hdmi_audio,
+                "monitor_volume": self.listen_level,
                 "preview_rate": self.preview_rate,
             }), encoding="utf-8")
             temporary.replace(path)
@@ -799,42 +804,52 @@ class CaptureWindow(Gtk.ApplicationWindow):
         return GLib.SOURCE_REMOVE
 
     def toggle_monitor(self, toggle):
-        if not toggle.get_active():
+        if toggle.get_active():
+            self.start_monitor()
+        else:
             self.stop_monitor()
-            return
+
+    def start_monitor(self):
         try:
-            frames = self.audio_capture.get_by_name("audio_frames") if self.audio_capture else None
-            caps = frames.get_static_pad("sink").get_current_caps() if frames else None
-            if not caps:
-                raise RuntimeError("Wait until HDMI audio is available.")
             pipeline = Gst.parse_launch(
                 "appsrc name=monitor_input is-live=true format=time do-timestamp=true"
                 " max-buffers=8 max-bytes=0 leaky-type=downstream"
                 " ! audioconvert ! audioresample ! volume name=monitor_gain"
-                " ! pulsesink sync=false async=false"
+                ' ! pulsesink client-name="OpenCapture" sync=false async=false'
             )
             source = pipeline.get_by_name("monitor_input")
-            source.set_property("caps", caps)
+            source.set_property("caps", Gst.Caps.from_string(HDMI_AUDIO_FORMAT))
             pipeline.get_by_name("monitor_gain").set_property("volume", self.listen_level / 100)
             self.watch(pipeline)
             self.monitor_pipeline = pipeline
             self.monitor_input = source
         except (GLib.Error, RuntimeError) as err:
-            toggle.set_active(False)
+            self.listen.set_active(False)
             self.note.set_label(f"Audio monitor unavailable. {err}")
 
     def adjust_monitor(self, slider):
-        self.listen_level = slider.get_value()
+        self.listen_level = round(slider.get_value())
         if self.monitor_pipeline:
             self.monitor_pipeline.get_by_name("monitor_gain").set_property("volume", self.listen_level / 100)
+        if self.monitor_save_source:
+            GLib.source_remove(self.monitor_save_source)
+        self.monitor_save_source = GLib.timeout_add(350, self.save_monitor_volume)
+
+    def save_monitor_volume(self):
+        self.monitor_save_source = 0
+        self.save_preferences()
+        return GLib.SOURCE_REMOVE
 
     def stop_monitor(self):
         self.monitor_input = None
         if self.monitor_pipeline:
             self.dispose_pipeline(self.monitor_pipeline)
             self.monitor_pipeline = None
-        if self.listen.get_active():
-            self.listen.set_active(False)
+
+    def update_audio_meters(self, values=()):
+        for index, meter in enumerate(self.audio_meters):
+            db = values[index] if index < len(values) else -60
+            meter.set_value(max(0.0, min(1.0, (db + 60) / 60)))
 
     def refresh_bridge_state(self, now):
         if self.bridge_check_pending or now < self.bridge_check_after:
@@ -1192,6 +1207,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
             capture.set_state(Gst.State.NULL)
             self.preview.remove(capture)
         self.stop_monitor()
+        self.update_audio_meters()
 
     def stop_preview(self):
         self.stop_audio_capture()
@@ -1205,7 +1221,6 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.hdr_relay = False
         self.sync_preferences()
         self.picture.set_paintable(None)
-        self.meter.set_value(0)
 
     def update_tonemapped_preview(self, now):
         if not self.hdr_input or not HDR_PREVIEW_READY.is_file():
@@ -1303,12 +1318,16 @@ class CaptureWindow(Gtk.ApplicationWindow):
             if self.record_audio:
                 self.note.set_label("HDMI audio reconnected. Recording continues.")
         audio_status = "Reconnecting HDMI audio" if self.audio_error else "Waiting for audio"
-        self.audio_status.set_label("Audio available" if live_audio else audio_status)
-        self.listen.set_sensitive(live_audio)
-        self.monitor_volume.set_sensitive(live_audio)
-        if not live_audio:
+        monitoring = self.listen.get_active()
+        if live_audio:
+            if monitoring and not self.monitor_pipeline:
+                self.start_monitor()
+            audio_status = "Monitoring HDMI audio" if self.monitor_pipeline else "Audio available"
+        else:
             self.stop_monitor()
-            self.meter.set_value(0)
+            self.update_audio_meters()
+        self.audio_status.set_label(audio_status)
+        self.listen.set_sensitive(live_audio or monitoring)
         self.snapshot.set_sensitive(receiving and not self.snapshot_busy and not self.control_pending)
         self.update_record_stats(now)
         self.record.set_sensitive(
@@ -1673,7 +1692,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
                 if not self.retry_hardware_start(error.message):
                     self.finish_recording(error.message)
             elif pipeline == self.monitor_pipeline:
-                self.stop_monitor()
+                self.listen.set_active(False)
                 self.note.set_label(f"Audio monitor stopped. {error.message}")
             elif pipeline == self.tonemapped_preview:
                 self.stop_tonemapped_preview()
@@ -1698,9 +1717,8 @@ class CaptureWindow(Gtk.ApplicationWindow):
               and message.src.has_as_ancestor(self.audio_capture)):
             data = message.get_structure()
             if data and data.has_name("level"):
-                values = data.get_value("rms")
-                if values:
-                    self.meter.set_value(max(0.0, min(1.0, (max(values) + 60) / 60)))
+                if self.audio_capture.get_by_name("audio").get_property("current-device") == self.audio:
+                    self.update_audio_meters(data.get_value("rms") or ())
 
     def close_request(self, _window):
         if self.recording:
@@ -1709,6 +1727,9 @@ class CaptureWindow(Gtk.ApplicationWindow):
             return True
         self.stop_preview()
         self.closed = True
+        if self.monitor_save_source:
+            GLib.source_remove(self.monitor_save_source)
+            self.save_monitor_volume()
         with self.snapshot_lock:
             self.snapshot_target = None
         GLib.source_remove(self.tick_source)
