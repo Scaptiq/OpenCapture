@@ -107,7 +107,8 @@ DEVICE_SETTINGS = (
 VIDEO_PIPELINE = (
     "v4l2src name=input io-mode=mmap ! queue ! decodebin"
 )
-HDMI_AUDIO_FORMAT = "audio/x-raw,format=S16LE,layout=interleaved,rate=48000,channels=2,channel-mask=(bitmask)0x3"
+HDMI_STEREO = "audio/x-raw,rate=48000,channels=2,channel-mask=(bitmask)0x3"
+HDMI_AUDIO_FORMAT = HDMI_STEREO + ",format=S16LE,layout=interleaved"
 AUDIO_CHAIN = (
     "pulsesrc name=audio provide-clock=false ! audioconvert ! audioresample"
     f" ! {HDMI_AUDIO_FORMAT}"
@@ -1514,7 +1515,8 @@ class CaptureWindow(Gtk.ApplicationWindow):
             + (" appsrc name=audio is-live=true format=time max-buffers=32"
                # The live mixer fills missing input with silence and finalizes when audio appsrc ends.
                " max-bytes=0 leaky-type=downstream ! audiomixer latency=200000000"
-               f" ! audioconvert ! {audio_encoder} ! queue ! mux.audio_0"
+               # Keep both input channels while allowing each encoder its preferred sample format.
+               f" ! {HDMI_STEREO} ! audioconvert ! {HDMI_STEREO} ! {audio_encoder} ! queue ! mux.audio_0"
                if self.include_hdmi_audio else "")
         )
         source = pipeline.get_by_name("input")
