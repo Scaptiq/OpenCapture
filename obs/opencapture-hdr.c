@@ -8,13 +8,37 @@
 
 OBS_DECLARE_MODULE()
 
-#define HDR_LABEL "OpenCapture OBS HDR"
 #define VIRTUAL_VIDEO "/sys/devices/virtual/video4linux"
 #define PULL_TIMEOUT (100 * GST_MSECOND)
 #define SIGNAL_TIMEOUT (3 * GST_SECOND)
 
-struct hdr_source {
+struct bridge_kind {
+	const char *name;
+	const char *label;
+	bool hdr;
+};
+
+static const struct bridge_kind hdr_kind = {"OpenCapture HDR10", "OpenCapture OBS HDR", true};
+static const struct bridge_kind sdr_kind = {"OpenCapture SDR", "Elgato 4K X (Bridge)", false};
+
+struct bridge_format {
+	const char *fourcc;
+	GstVideoFormat raw;
+	enum video_format obs;
+	bool jpeg;
+};
+
+static const struct bridge_format formats[] = {
+	{"P010", GST_VIDEO_FORMAT_P010_10LE, VIDEO_FORMAT_P010, false},
+	{"YU12", GST_VIDEO_FORMAT_I420, VIDEO_FORMAT_I420, false},
+	{"NV12", GST_VIDEO_FORMAT_NV12, VIDEO_FORMAT_NV12, false},
+	{"YUYV", GST_VIDEO_FORMAT_YUY2, VIDEO_FORMAT_YUY2, false},
+	{"MJPG", GST_VIDEO_FORMAT_I420, VIDEO_FORMAT_I420, true},
+};
+
+struct bridge_source {
 	obs_source_t *source;
+	const struct bridge_kind *kind;
 	GThread *worker;
 	GMutex mutex;
 	GCond wake;
@@ -36,14 +60,22 @@ static char *active_mode(const char *node)
 	if (g_strcmp0(state, "capture") != 0)
 		return NULL;
 
-	char *mode = read_attribute(node, "format");
-	if (mode && g_str_has_prefix(mode, "P010:"))
-		return mode;
-	g_free(mode);
+	return read_attribute(node, "format");
+}
+
+static const struct bridge_format *bridge_format(const struct bridge_kind *kind, const char *mode)
+{
+	if (!mode || strlen(mode) < 6 || mode[4] != ':')
+		return NULL;
+	for (size_t i = 0; i < G_N_ELEMENTS(formats); i++) {
+		const struct bridge_format *format = &formats[i];
+		if (kind->hdr == (format->obs == VIDEO_FORMAT_P010) && strncmp(mode, format->fourcc, 4) == 0)
+			return format;
+	}
 	return NULL;
 }
 
-static char *find_bridge(char **mode)
+static char *find_bridge(const struct bridge_kind *kind, char **mode)
 {
 	/* Only virtual nodes with the packaged bridge's name are candidates. */
 	g_autoptr(GDir) devices = g_dir_open(VIRTUAL_VIDEO, 0, NULL);
@@ -56,18 +88,20 @@ static char *find_bridge(char **mode)
 		    strspn(node + 5, "0123456789") != strlen(node + 5))
 			continue;
 		g_autofree char *label = read_attribute(node, "name");
-		if (g_strcmp0(label, HDR_LABEL) != 0)
+		if (g_strcmp0(label, kind->label) != 0)
 			continue;
-		*mode = active_mode(node);
-		if (*mode)
+		g_autofree char *current = active_mode(node);
+		if (bridge_format(kind, current)) {
+			*mode = g_steal_pointer(&current);
 			return g_strdup(node);
+		}
 	}
 	return NULL;
 }
 
-static GstCaps *mode_caps(const char *mode)
+static GstCaps *mode_caps(const char *mode, const struct bridge_format *format)
 {
-	g_auto(GStrv) fields = g_strsplit_set(mode + strlen("P010:"), "x@/", 0);
+	g_auto(GStrv) fields = g_strsplit_set(mode + 5, "x@/", 0);
 	const guint count = g_strv_length(fields);
 	if (count < 3 || count > 4)
 		return NULL;
@@ -77,15 +111,18 @@ static GstCaps *mode_caps(const char *mode)
 		if (!g_ascii_string_to_unsigned(fields[i], 10, 1, G_MAXINT, &values[i], NULL))
 			return NULL;
 	}
-	if (values[0] % 2 || values[1] % 2)
+	if (values[0] % 2 || (format->obs != VIDEO_FORMAT_YUY2 && values[1] % 2))
 		return NULL;
 
-	return gst_caps_new_simple("video/x-raw", "format", G_TYPE_STRING, "P010_10LE", "width", G_TYPE_INT,
-				   (int)values[0], "height", G_TYPE_INT, (int)values[1], "framerate",
-				   GST_TYPE_FRACTION, (int)values[2], (int)values[3], NULL);
+	GstCaps *caps = gst_caps_new_simple(format->jpeg ? "image/jpeg" : "video/x-raw", "width", G_TYPE_INT,
+					   (int)values[0], "height", G_TYPE_INT, (int)values[1], "framerate",
+					   GST_TYPE_FRACTION, (int)values[2], (int)values[3], NULL);
+	if (!format->jpeg)
+		gst_caps_set_simple(caps, "format", G_TYPE_STRING, gst_video_format_to_string(format->raw), NULL);
+	return caps;
 }
 
-static bool visible(struct hdr_source *state)
+static bool visible(struct bridge_source *state)
 {
 	g_mutex_lock(&state->mutex);
 	const bool active = state->visible && !state->closing;
@@ -93,7 +130,7 @@ static bool visible(struct hdr_source *state)
 	return active;
 }
 
-static bool wait_for_visibility(struct hdr_source *state)
+static bool wait_for_visibility(struct bridge_source *state)
 {
 	g_mutex_lock(&state->mutex);
 	while (!state->visible && !state->closing)
@@ -119,24 +156,30 @@ static uint64_t frame_time(GstElement *pipeline, GstSample *sample, GstBuffer *b
 	return timestamp <= now + GST_SECOND && (timestamp >= now || now - timestamp < SIGNAL_TIMEOUT) ? timestamp : now;
 }
 
-static bool output_frame(struct hdr_source *state, GstElement *pipeline, GstSample *sample, uint64_t *last_time)
+static bool output_frame(struct bridge_source *state, GstElement *pipeline, GstSample *sample,
+			 const struct bridge_format *format, uint64_t *last_time)
 {
 	GstVideoInfo info;
 	GstBuffer *buffer = gst_sample_get_buffer(sample);
 	if (!buffer || !gst_video_info_from_caps(&info, gst_sample_get_caps(sample)) ||
-	    GST_VIDEO_INFO_FORMAT(&info) != GST_VIDEO_FORMAT_P010_10LE ||
-	    GST_VIDEO_INFO_WIDTH(&info) % 2 || GST_VIDEO_INFO_HEIGHT(&info) % 2)
+	    GST_VIDEO_INFO_FORMAT(&info) != format->raw || GST_VIDEO_INFO_WIDTH(&info) % 2 ||
+	    (format->obs != VIDEO_FORMAT_YUY2 && GST_VIDEO_INFO_HEIGHT(&info) % 2))
 		return false;
 
+	const bool hdr = state->kind->hdr;
+	const enum video_colorspace sdr_color =
+		info.colorimetry.matrix == GST_VIDEO_COLOR_MATRIX_BT601 ? VIDEO_CS_601 : VIDEO_CS_709;
+	const enum video_colorspace color = hdr ? VIDEO_CS_2100_PQ : sdr_color;
+	const bool full_range = !hdr && info.colorimetry.range == GST_VIDEO_COLOR_RANGE_0_255;
 	struct obs_source_frame2 frame = {
 		.width = GST_VIDEO_INFO_WIDTH(&info),
 		.height = GST_VIDEO_INFO_HEIGHT(&info),
 		.timestamp = frame_time(pipeline, sample, buffer),
-		.format = VIDEO_FORMAT_P010,
-		.range = VIDEO_RANGE_PARTIAL,
-		.trc = VIDEO_TRC_PQ,
+		.format = format->obs,
+		.range = full_range ? VIDEO_RANGE_FULL : VIDEO_RANGE_PARTIAL,
+		.trc = hdr ? VIDEO_TRC_PQ : VIDEO_TRC_DEFAULT,
 	};
-	if (!video_format_get_parameters_for_format(VIDEO_CS_2100_PQ, frame.range, frame.format, frame.color_matrix,
+	if (!video_format_get_parameters_for_format(color, frame.range, frame.format, frame.color_matrix,
 						   frame.color_range_min, frame.color_range_max))
 		return false;
 
@@ -145,10 +188,15 @@ static bool output_frame(struct hdr_source *state, GstElement *pipeline, GstSamp
 		return false;
 
 	bool valid = true;
-	for (unsigned int plane = 0; plane < 2; plane++) {
+	for (unsigned int plane = 0; plane < GST_VIDEO_INFO_N_PLANES(&info); plane++) {
 		const int stride = GST_VIDEO_FRAME_PLANE_STRIDE(&mapped, plane);
+		uint64_t row_bytes = frame.width;
+		if (format->obs == VIDEO_FORMAT_P010 || format->obs == VIDEO_FORMAT_YUY2)
+			row_bytes *= 2;
+		else if (format->obs == VIDEO_FORMAT_I420 && plane != 0)
+			row_bytes /= 2;
 		frame.data[plane] = GST_VIDEO_FRAME_PLANE_DATA(&mapped, plane);
-		if (stride <= 0 || (uint64_t)stride < (uint64_t)frame.width * 2 || !frame.data[plane]) {
+		if (stride <= 0 || (uint64_t)stride < row_bytes || !frame.data[plane]) {
 			valid = false;
 			break;
 		}
@@ -158,7 +206,7 @@ static bool output_frame(struct hdr_source *state, GstElement *pipeline, GstSamp
 		if (frame.timestamp <= *last_time)
 			frame.timestamp = *last_time + 1;
 		if (!*last_time)
-			blog(LOG_INFO, "[OpenCapture HDR10] Capturing %ux%u P010 PQ", frame.width, frame.height);
+			blog(LOG_INFO, "[%s] Capturing %ux%u %s", state->kind->name, frame.width, frame.height, format->fourcc);
 		*last_time = frame.timestamp;
 		/* libobs copies the planes before returning. */
 		obs_source_output_video2(state->source, &frame);
@@ -167,19 +215,23 @@ static bool output_frame(struct hdr_source *state, GstElement *pipeline, GstSamp
 	return valid;
 }
 
-static void capture(struct hdr_source *state, const char *node, const char *mode)
+static void capture(struct bridge_source *state, const char *node, const char *mode)
 {
-	g_autoptr(GstCaps) caps = mode_caps(mode);
+	const struct bridge_format *format = bridge_format(state->kind, mode);
+	if (!format)
+		return;
+	g_autoptr(GstCaps) caps = mode_caps(mode, format);
 	if (!caps)
 		return;
 
 	g_autoptr(GError) error = NULL;
-	g_autoptr(GstElement) pipeline = gst_parse_launch(
-		"v4l2src name=input io-mode=mmap ! capsfilter name=mode"
-		" ! appsink name=frames sync=false async=false max-buffers=1 drop=true enable-last-sample=false",
-		&error);
+	g_autofree char *description = g_strconcat(
+		"v4l2src name=input io-mode=mmap ! capsfilter name=mode",
+		format->jpeg ? " ! jpegdec ! videoconvert ! video/x-raw,format=I420" : "",
+		" ! appsink name=frames sync=false async=false max-buffers=1 drop=true enable-last-sample=false", NULL);
+	g_autoptr(GstElement) pipeline = gst_parse_launch(description, &error);
 	if (!pipeline || error) {
-		blog(LOG_DEBUG, "[OpenCapture HDR10] Cannot create capture pipeline: %s",
+		blog(LOG_DEBUG, "[%s] Cannot create capture pipeline: %s", state->kind->name,
 		     error ? error->message : "unknown error");
 		return;
 	}
@@ -210,7 +262,7 @@ static void capture(struct hdr_source *state, const char *node, const char *mode
 			g_autoptr(GstMessage) message = gst_bus_pop_filtered(bus, GST_MESSAGE_ERROR | GST_MESSAGE_EOS);
 			if (message || now - last_frame >= SIGNAL_TIMEOUT)
 				break;
-			if (sample && output_frame(state, pipeline, sample, &last_time))
+			if (sample && output_frame(state, pipeline, sample, format, &last_time))
 				last_frame = now;
 		}
 		if (last_time)
@@ -221,10 +273,10 @@ static void capture(struct hdr_source *state, const char *node, const char *mode
 
 static gpointer worker(gpointer data)
 {
-	struct hdr_source *state = data;
+	struct bridge_source *state = data;
 	while (wait_for_visibility(state)) {
 		g_autofree char *mode = NULL;
-		g_autofree char *node = find_bridge(&mode);
+		g_autofree char *node = find_bridge(state->kind, &mode);
 		if (node && visible(state))
 			capture(state, node, mode);
 
@@ -236,27 +288,45 @@ static gpointer worker(gpointer data)
 	return NULL;
 }
 
-static const char *source_name(void *unused)
+static const char *hdr_name(void *unused)
 {
 	UNUSED_PARAMETER(unused);
-	return "OpenCapture HDR10";
+	return hdr_kind.name;
 }
 
-static void *source_create(obs_data_t *settings, obs_source_t *source)
+static const char *sdr_name(void *unused)
 {
-	UNUSED_PARAMETER(settings);
-	struct hdr_source *state = g_new0(struct hdr_source, 1);
+	UNUSED_PARAMETER(unused);
+	return sdr_kind.name;
+}
+
+static void *source_create(obs_source_t *source, const struct bridge_kind *kind)
+{
+	struct bridge_source *state = g_new0(struct bridge_source, 1);
 	state->source = source;
+	state->kind = kind;
 	g_mutex_init(&state->mutex);
 	g_cond_init(&state->wake);
 	obs_source_set_async_unbuffered(source, true);
-	state->worker = g_thread_new("opencapture-hdr", worker, state);
+	state->worker = g_thread_new("opencapture-video", worker, state);
 	return state;
+}
+
+static void *hdr_create(obs_data_t *settings, obs_source_t *source)
+{
+	UNUSED_PARAMETER(settings);
+	return source_create(source, &hdr_kind);
+}
+
+static void *sdr_create(obs_data_t *settings, obs_source_t *source)
+{
+	UNUSED_PARAMETER(settings);
+	return source_create(source, &sdr_kind);
 }
 
 static void source_destroy(void *data)
 {
-	struct hdr_source *state = data;
+	struct bridge_source *state = data;
 	g_mutex_lock(&state->mutex);
 	state->closing = true;
 	g_cond_signal(&state->wake);
@@ -267,7 +337,7 @@ static void source_destroy(void *data)
 	g_free(state);
 }
 
-static void set_visible(struct hdr_source *state, bool shown)
+static void set_visible(struct bridge_source *state, bool shown)
 {
 	g_mutex_lock(&state->mutex);
 	state->visible = shown;
@@ -289,7 +359,7 @@ bool obs_module_load(void)
 {
 	g_autoptr(GError) error = NULL;
 	if (!gst_init_check(NULL, NULL, &error)) {
-		blog(LOG_ERROR, "[OpenCapture HDR10] GStreamer initialization failed: %s",
+		blog(LOG_ERROR, "[OpenCapture] GStreamer initialization failed: %s",
 		     error ? error->message : "unknown error");
 		return false;
 	}
@@ -298,17 +368,28 @@ bool obs_module_load(void)
 		.id = "opencapture_hdr10",
 		.type = OBS_SOURCE_TYPE_INPUT,
 		.output_flags = OBS_SOURCE_ASYNC_VIDEO | OBS_SOURCE_DO_NOT_DUPLICATE | OBS_SOURCE_CAP_DONT_SHOW_PROPERTIES,
-		.get_name = source_name,
-		.create = source_create,
+		.get_name = hdr_name,
+		.create = hdr_create,
+		.destroy = source_destroy,
+		.show = source_show,
+		.hide = source_hide,
+	};
+	static struct obs_source_info sdr = {
+		.id = "opencapture_sdr",
+		.type = OBS_SOURCE_TYPE_INPUT,
+		.output_flags = OBS_SOURCE_ASYNC_VIDEO | OBS_SOURCE_DO_NOT_DUPLICATE | OBS_SOURCE_CAP_DONT_SHOW_PROPERTIES,
+		.get_name = sdr_name,
+		.create = sdr_create,
 		.destroy = source_destroy,
 		.show = source_show,
 		.hide = source_hide,
 	};
 	obs_register_source(&hdr);
+	obs_register_source(&sdr);
 	return true;
 }
 
 const char *obs_module_description(void)
 {
-	return "Native P010 HDR10 from the OpenCapture bridge";
+	return "SDR and native P010 HDR10 from the OpenCapture bridge";
 }

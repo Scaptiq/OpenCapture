@@ -41,7 +41,7 @@ recording keeps the source timestamps and can have a variable frame rate.
 
 One OpenCapture package installs and updates the desktop app with its capture
 library and HDR tools, device controls, diagnostics, the boot-time OBS bridge,
-the native OBS HDR10 source, and the HDR loopback driver.
+the native OBS SDR and HDR10 sources, and the HDR loopback driver.
 
 1. Open the current preview and download the `opencapture-<version>-<release>-x86_64.pkg.tar.zst`
    file under **Assets**. [OpenCapture releases](https://github.com/Scaptiq/OpenCapture/releases)
@@ -100,9 +100,16 @@ before OBS can open it.
 
 ## Use with OBS
 
-Add **Video Capture Device (V4L2)** and select **Elgato 4K X (Bridge)**.
-The bridge runs independently of the desktop app. OBS can use the card's HDMI
-audio as a separate audio input.
+Restart OBS after installing OpenCapture and add **OpenCapture SDR** under
+**Sources** in the Arch or CachyOS package of OBS Studio 33 or later. This
+source waits for the bridge to publish video and reconnects when the signal or
+capture mode changes. The bridge runs independently of the desktop app. Add the
+card's HDMI audio as a separate OBS audio input.
+
+The bridge is also available under **Video Capture Device (V4L2) → Elgato 4K X
+(Bridge)**. When switching to **OpenCapture SDR**, remove existing V4L2 sources
+that read that endpoint so the new source can claim it. In another scene, add
+the existing **OpenCapture SDR** source.
 
 For native HDR10 video in the Arch or CachyOS package of OBS Studio 33 or later:
 
@@ -114,17 +121,17 @@ For native HDR10 video in the Arch or CachyOS package of OBS Studio 33 or later:
 3. In **Settings → Advanced → Video**, select **P010**, **Rec. 2100 (PQ)** and
    **Limited**. Set the intended output resolution and frame rate in
    **Settings → Video**, and select a 10-bit HEVC or AV1 recording encoder.
-   The standard V4L2 source above provides a tone-mapped SDR signal when an
-   HDR10 preset is active.
+   **OpenCapture SDR** provides a tone-mapped SDR signal when an HDR10 preset
+   is active.
 
 To change the shared preset, open **Device settings**, select **Capture preset**
 and a new value, then select **Apply setting**. End any recording before
-applying a change. If OBS holds the old loopback format, close the app
-using that input so the bridge can retry. On a 5 Gbps link, 4K SDR options
+applying a change. If a standard V4L2 source holds the old loopback format,
+remove or close that source so the bridge can retry. On a 5 Gbps link, 4K SDR options
 include uncompressed 4K30 or 4K60, 4K120, and 4K144 over MJPEG when advertised
 by the card. Uncompressed 4K60 and the highest HDR10 presets require a 10 Gbps
-link. OpenCapture checks known USB speeds before applying those presets. Set
-the matching OBS source format and recording frame rate.
+link. OpenCapture checks known USB speeds before applying those presets. Set the
+intended recording frame rate in OBS.
 [Elgato's capture format matrix](https://help.elgato.com/hc/en-us/articles/23479175821069-Elgato-Game-Capture-4K-X-Supported-Resolutions-and-Frame-Rates)
 
 If the 4K X reconnects at 5 Gbps with a saved 10 Gbps preset, the bridge tries an
