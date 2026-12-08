@@ -1,7 +1,7 @@
 # Build from a full OpenCapture checkout.
 pkgname=opencapture
 pkgver=0.1.0
-pkgrel=46
+pkgrel=47
 pkgdesc='Linux capture studio for V4L2 inputs with an independent Elgato 4K X OBS bridge'
 arch=('x86_64')
 url='https://github.com/Scaptiq/OpenCapture'

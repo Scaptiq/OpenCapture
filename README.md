@@ -76,8 +76,12 @@ need administrator access, the desktop presents an authentication dialog.
 ## Choose a capture input
 
 Select your card under **Capture input**. Standard Linux Video4Linux (V4L2)
-devices use their negotiated mode. OpenCapture remembers the selected device
-when it reconnects to the same port.
+devices use **Automatic** by default. In **Capture mode**, choose a resolution,
+frame rate, and video format from the concrete modes the device reports. The
+Signal panel shows the negotiated mode and the measured frame rate. OpenCapture
+remembers the choice for that device when it reconnects to the same port.
+Choose **Automatic** again if the selected mode stops working or the device
+only reports ranges.
 
 For these devices, use **Audio input** to choose the card's Linux audio source.
 **Automatic (same device)** uses an audio source only when it can match one

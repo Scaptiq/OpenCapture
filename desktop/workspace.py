@@ -112,7 +112,7 @@ def section(parent, title):
     return block
 
 
-def input_selector(title):
+def input_selector(title, *, wrap=False):
     group = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
     caption = Gtk.Label(label=title, use_underline=True, xalign=0)
     dropdown = Gtk.DropDown.new_from_strings([])
@@ -122,8 +122,11 @@ def input_selector(title):
     dropdown.update_property([Gtk.AccessibleProperty.LABEL], [caption.get_text()])
 
     def setup(_factory, item):
-        label = Gtk.Label(xalign=0)
-        label.set_ellipsize(Pango.EllipsizeMode.END)
+        label = Gtk.Label(xalign=0, wrap=wrap)
+        if wrap:
+            label.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        else:
+            label.set_ellipsize(Pango.EllipsizeMode.END)
         label.set_max_width_chars(24)
         item.set_child(label)
 
@@ -152,6 +155,10 @@ def build_controls(window):
     signal = section(panel, "Signal")
     selector, window.capture_input = input_selector("_Capture input")
     signal.append(selector)
+    window.capture_mode_control, window.capture_mode = input_selector("Capture _mode", wrap=True)
+    window.capture_mode.set_search_match_mode(Gtk.StringFilterMatchMode.SUBSTRING)
+    window.capture_mode.set_tooltip_text("Resolution, frame rate, and video format requested from the capture device")
+    signal.append(window.capture_mode_control)
     window.status = text("Looking for the bridge", wrap=True)
     window.signal_detail = text("", "secondary", wrap=True)
     signal.append(window.status)
