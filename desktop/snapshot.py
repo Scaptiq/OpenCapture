@@ -7,6 +7,7 @@ import gi
 gi.require_version("Gst", "1.0")
 from gi.repository import GLib, Gst
 
+from hdr import is_hdr10, tone_mapped_png
 
 def _encoding_error(pipeline, fallback):
     message = pipeline.get_bus().pop_filtered(Gst.MessageType.ERROR)
@@ -53,7 +54,7 @@ def _encode_frame(sample):
 
 def save_snapshot(sample, destination):
     """Save a decoded Gst.Sample at native resolution. Call on a worker thread."""
-    data = _encode_frame(sample)
+    data = tone_mapped_png(sample) if is_hdr10(sample.get_caps()) else _encode_frame(sample)
     path = Path(destination)
     output = path.open("xb")
     try:

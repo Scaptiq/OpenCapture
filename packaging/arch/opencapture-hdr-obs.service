@@ -1,0 +1,11 @@
+[Unit]
+Description=OpenCapture HDR to SDR preview and OBS bridge
+After=elgato4k-capture.service
+PartOf=elgato4k-capture.service
+
+[Service]
+RuntimeDirectory=opencapture-hdr-obs
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python /usr/lib/opencapture/hdr_obs.py
+Restart=on-failure
+RestartSec=2

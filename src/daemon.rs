@@ -22,8 +22,10 @@ use crate::capture::{
     CaptureFormat, CaptureOptions, CaptureOutput, DEFAULT_URB_COUNT, DEFAULT_URB_SIZE,
     UvcVideoMode, find_4kx_video_stream, platform, run_capture_with_preview, select_mode,
 };
+use crate::device::ElgatoDevice;
 use crate::diagnostics::{detect_hypervisor, read_4kx_link_speed_mbps};
 use crate::error::ElgatoError;
+use crate::settings::{DeviceModel, HdrToneMapping};
 
 /// Default configuration file read by `--daemon`.
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/elgato4k/capture.conf";
@@ -32,6 +34,7 @@ pub const DEFAULT_V4L2_NODE: &str = "/dev/video10";
 /// Human-readable label configured for `v4l2loopback` so OBS clearly distinguishes it.
 pub const BRIDGE_CARD_LABEL: &str = "Elgato 4K X (Bridge)";
 const PREVIEW_CARD_LABEL: &str = "OpenCapture Preview";
+const HDR_CONVERSION_CARD_LABEL: &str = "OpenCapture HDR Conversion";
 
 const INSTALL_BIN_PATH: &str = "/usr/local/bin/elgato4k-linux";
 const SERVICE_NAME: &str = "elgato4k-capture.service";
@@ -271,6 +274,9 @@ pub fn choose_best_mode(
     speed_mbps: Option<u32>,
     is_vm: bool,
 ) -> Result<(CaptureFormat, u16, u16, u32), ElgatoError> {
+    if req_format == Some(CaptureFormat::P010) {
+        return choose_hdr_mode(modes, req_size, req_fps, speed_mbps, is_vm);
+    }
     let is_10g = speed_mbps.unwrap_or(10000) >= 10000;
     let candidates: &[(CaptureFormat, u16, u16, u32)] = if is_10g && !is_vm {
         &[
@@ -313,6 +319,7 @@ pub fn choose_best_mode(
     // all advertised modes matching the user's constraints, preferring highest resolution.
     let mut matching: Vec<&UvcVideoMode> = modes
         .iter()
+        .filter(|m| m.format != CaptureFormat::P010)
         .filter(|m| req_format.is_none_or(|f| m.format == f))
         .filter(|m| req_size.is_none_or(|(w, h)| m.width == w && m.height == h))
         .collect();
@@ -350,6 +357,42 @@ pub fn choose_best_mode(
     Err(ElgatoError::UvcTransfer(
         "No matching UVC video mode advertised by the 4K X".into(),
     ))
+}
+
+fn choose_hdr_mode(
+    modes: &[UvcVideoMode],
+    req_size: Option<(u16, u16)>,
+    req_fps: Option<u32>,
+    speed_mbps: Option<u32>,
+    is_vm: bool,
+) -> Result<(CaptureFormat, u16, u16, u32), ElgatoError> {
+    // P010 modes in Elgato's 4K X capture format matrix, ordered by detail.
+    const MODES: [(u16, u16, u32, u32); 7] = [
+        (3840, 2160, 30, 10000),
+        (2560, 1440, 60, 10000),
+        (2560, 1440, 30, 5000),
+        (1920, 1080, 120, 10000),
+        (1920, 1080, 60, 5000),
+        (1280, 720, 120, 5000),
+        (1280, 720, 60, 5000),
+    ];
+    let link_mbps = speed_mbps.unwrap_or(5000);
+    let auto_in_vm = is_vm && req_size.is_none() && req_fps.is_none();
+    for (width, height, fps, min_link) in MODES {
+        if link_mbps < min_link
+            || (auto_in_vm && height == 2160)
+            || req_size.is_some_and(|size| size != (width, height))
+            || req_fps.is_some_and(|rate| rate != fps)
+        {
+            continue;
+        }
+        if select_mode(modes, CaptureFormat::P010, width, height, fps).is_ok() {
+            return Ok((CaptureFormat::P010, width, height, fps));
+        }
+    }
+    Err(ElgatoError::UvcTransfer(format!(
+        "No compatible HDR10 (P010) mode advertised by the 4K X at {link_mbps} Mbps. Check the USB link or choose a lower HDR preset."
+    )))
 }
 
 fn sleep_interruptible(total: Duration) {
@@ -399,6 +442,8 @@ pub fn run_daemon(
     }
 
     let cfg = load_config_with_overrides(config_path, overrides)?;
+    let publish_hdr_obs = std::env::var("OPENCAPTURE_HDR_OBS").as_deref() == Ok("1")
+        && cfg.v4l2_out.is_none();
     platform::install_signal_handlers();
 
     let mut announced_usb_wait = false;
@@ -471,11 +516,51 @@ pub fn run_daemon(
             }
         };
 
+        let preview = find_labeled_loopback(sys_root, Path::new("/dev"), PREVIEW_CARD_LABEL, None)
+            .filter(|device| device != &v4l2_dev);
+        let convert_hdr = format == CaptureFormat::P010 && publish_hdr_obs;
+        let conversion_input = convert_hdr
+            .then(|| find_labeled_loopback(sys_root, Path::new("/dev"), HDR_CONVERSION_CARD_LABEL, None))
+            .flatten();
+        let (output, preview) = if convert_hdr {
+            // The desktop consumes the original recording signal. The separately
+            // supervised conversion service consumes its own copy of the signal.
+            let (Some(preview), Some(conversion)) = (preview.as_deref(), conversion_input.as_deref()) else {
+                eprintln!("Waiting for the OpenCapture HDR loopback devices...");
+                sleep_interruptible(Duration::from_secs(2));
+                continue;
+            };
+            (preview, Some(conversion))
+        } else {
+            (v4l2_dev.as_str(), preview.as_deref())
+        };
+
+        if format == CaptureFormat::P010 {
+            let probe = platform::probe_hdr_output(output, width, height).and_then(|()| {
+                if let Some(conversion) = conversion_input.as_deref() {
+                    platform::probe_hdr_output(conversion, width, height)
+                } else {
+                    Ok(())
+                }
+            });
+            if let Err(err) = probe {
+                eprintln!("HDR10 loopback unavailable: {err}; retrying in 2s...");
+                sleep_interruptible(Duration::from_secs(2));
+                continue;
+            }
+            let result = ElgatoDevice::open_device(&info.device, DeviceModel::Elgato4KX, info.pid)
+                .and_then(|device| device.set_hdr_mapping(HdrToneMapping::Off));
+            if let Err(err) = result {
+                eprintln!("Could not disable 4K X tone mapping for HDR10 capture: {err}; retrying in 2s...");
+                sleep_interruptible(Duration::from_secs(2));
+                continue;
+            }
+        }
         drop(info);
         drop(usb_ctx);
 
         eprintln!(
-            "Plug-and-play bridge starting -> {v4l2_dev} ({format} {width}x{height} @ {fps} fps, link={} Mbps, vm={is_vm})",
+            "Plug-and-play bridge starting -> {output} ({format} {width}x{height} @ {fps} fps, link={} Mbps, vm={is_vm})",
             speed_mbps
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| "unknown".into())
@@ -486,7 +571,7 @@ pub fn run_daemon(
             width,
             height,
             fps,
-            output: CaptureOutput::V4l2Loopback(v4l2_dev.clone()),
+            output: CaptureOutput::V4l2Loopback(output.to_string()),
             duration: None,
             max_frames: None,
             urb_count: cfg.urb_count,
@@ -494,9 +579,7 @@ pub fn run_daemon(
             quiet: true,
         };
 
-        let preview = find_labeled_loopback(sys_root, Path::new("/dev"), PREVIEW_CARD_LABEL, None)
-            .filter(|device| device != &v4l2_dev);
-        match run_capture_with_preview(&opts, preview.as_deref()) {
+        match run_capture_with_preview(&opts, preview, convert_hdr) {
             Ok(()) => {
                 if platform::stop_requested() {
                     break;
@@ -821,6 +904,37 @@ mod tests {
             choose_best_mode(&modes, Some(CaptureFormat::Mjpg), None, Some(120), Some(10000), true)
                 .unwrap(),
             (CaptureFormat::Mjpg, 3840, 2160, 120)
+        );
+    }
+
+    #[test]
+    fn hdr_capture_requires_opt_in_and_respects_the_usb_link() {
+        let modes = [
+            mode(CaptureFormat::P010, 3840, 2160, &[30]),
+            mode(CaptureFormat::P010, 2560, 1440, &[60, 30]),
+            mode(CaptureFormat::P010, 1920, 1080, &[120, 60]),
+        ];
+        let p010 = Some(CaptureFormat::P010);
+        assert!(choose_best_mode(&modes, None, None, None, Some(10000), false).is_err());
+        assert_eq!(
+            choose_best_mode(&modes, p010, None, None, Some(10000), false).unwrap(),
+            (CaptureFormat::P010, 3840, 2160, 30)
+        );
+        assert_eq!(
+            choose_best_mode(&modes, p010, None, None, Some(10000), true).unwrap(),
+            (CaptureFormat::P010, 2560, 1440, 60)
+        );
+        assert_eq!(
+            choose_best_mode(&modes, p010, None, None, Some(5000), false).unwrap(),
+            (CaptureFormat::P010, 2560, 1440, 30)
+        );
+        assert!(
+            choose_best_mode(&modes, p010, Some((3840, 2160)), Some(30), Some(5000), false)
+                .is_err()
+        );
+        assert!(
+            choose_best_mode(&modes, p010, Some((3840, 2160)), Some(60), Some(10000), false)
+                .is_err()
         );
     }
 

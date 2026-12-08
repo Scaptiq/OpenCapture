@@ -30,11 +30,16 @@ impl ElgatoDevice {
     /// Scan the USB bus, open the first supported device, and claim its interface.
     pub fn open() -> Result<Self, ElgatoError> {
         let context = Context::new()?;
-
         let found = Self::find_device(&context)?;
-        let handle = found.device.open()?;
-        let model = found.model;
-        let pid = found.pid;
+        Self::open_device(&found.device, found.model, found.pid)
+    }
+
+    pub(crate) fn open_device(
+        device: &Device<Context>,
+        model: DeviceModel,
+        pid: u16,
+    ) -> Result<Self, ElgatoError> {
+        let handle = device.open()?;
 
         let interface_num = match model {
             DeviceModel::Elgato4KX => UVC_INTERFACE,

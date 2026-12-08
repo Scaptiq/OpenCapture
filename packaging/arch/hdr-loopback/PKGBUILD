@@ -1,0 +1,33 @@
+# Patched v4l2loopback sources for OpenCapture's P010 HDR modes.
+pkgname=opencapture-v4l2loopback-dkms
+pkgver=0.15.4
+pkgrel=2
+pkgdesc='V4L2 loopback module sources with P010 and HDR colorimetry support'
+arch=('any')
+url='https://github.com/v4l2loopback/v4l2loopback'
+license=('GPL-2.0-or-later')
+depends=('dkms')
+provides=("v4l2loopback-dkms=$pkgver" 'V4L2LOOPBACK-MODULE')
+conflicts=('v4l2loopback-dkms')
+source=("v4l2loopback-$pkgver.tar.gz::https://codeload.github.com/v4l2loopback/v4l2loopback/tar.gz/refs/tags/v$pkgver"
+        'p010.patch'
+        'zz-opencapture-hdr.conf')
+sha256sums=('21a17702648aa6a937b88a93bd71ef9f547815ead28719cafcfcc247396643dc'
+            '438ceec11f0451b3bed834e1764edb7f7232d2e23f933a2d817c4f7ee9088933'
+            '866197a45f1134537d45e56810d66a1cdc9ccb3d047e0119eb0c686a74cf377d')
+_dkmsver="$pkgver.opencapture$pkgrel"
+
+prepare() {
+    cd "v4l2loopback-$pkgver"
+    patch -Np1 -i "$srcdir/p010.patch"
+    sed -i "s/^PACKAGE_VERSION=.*/PACKAGE_VERSION=\"$_dkmsver\"/" dkms.conf
+}
+
+package() {
+    cd "v4l2loopback-$pkgver"
+    install -d "$pkgdir/usr/src/v4l2loopback-$_dkmsver"
+    install -m644 Kbuild Makefile dkms.conf v4l2loopback.c v4l2loopback.h \
+        v4l2loopback_formats.h "$pkgdir/usr/src/v4l2loopback-$_dkmsver/"
+    install -Dm644 COPYING "$pkgdir/usr/share/licenses/$pkgname/COPYING"
+    install -Dm644 "$srcdir/zz-opencapture-hdr.conf" "$pkgdir/usr/lib/modprobe.d/zz-opencapture-hdr.conf"
+}

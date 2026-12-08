@@ -9,6 +9,7 @@ fi
 case "$#:${1-}:${2-}" in
     1:restart:) ;;
     2:capture-mode:auto|2:capture-mode:1080p60|2:capture-mode:1440p60|2:capture-mode:2160p60) ;;
+    2:capture-mode:hdr-auto|2:capture-mode:hdr-720p120|2:capture-mode:hdr-1080p60|2:capture-mode:hdr-1080p120|2:capture-mode:hdr-1440p30|2:capture-mode:hdr-1440p60|2:capture-mode:hdr-2160p30) ;;
     2:hdmi-range:auto|2:hdmi-range:expand|2:hdmi-range:shrink) ;;
     2:edid-source:display|2:edid-source:merged|2:edid-source:internal) ;;
     2:hdr-map:on|2:hdr-map:off) ;;
@@ -23,6 +24,8 @@ if ! /usr/bin/flock -n 9; then
 fi
 
 service=elgato4k-capture.service
+config_dir=/etc/opencapture
+config=$config_dir/bridge-mode.conf
 if [[ $1 == restart ]]; then
     exec /usr/bin/systemctl restart "$service"
 fi
@@ -37,9 +40,26 @@ if [[ $1 == capture-mode ]]; then
         1080p60) args='--format yu12 --size 1920x1080 --fps 60' ;;
         1440p60) args='--format yu12 --size 2560x1440 --fps 60' ;;
         2160p60) args='--format yu12 --size 3840x2160 --fps 60' ;;
+        hdr-auto) args='--format p010' ;;
+        hdr-720p120) args='--format p010 --size 1280x720 --fps 120' ;;
+        hdr-1080p60) args='--format p010 --size 1920x1080 --fps 60' ;;
+        hdr-1080p120) args='--format p010 --size 1920x1080 --fps 120' ;;
+        hdr-1440p30) args='--format p010 --size 2560x1440 --fps 30' ;;
+        hdr-1440p60) args='--format p010 --size 2560x1440 --fps 60' ;;
+        hdr-2160p30) args='--format p010 --size 3840x2160 --fps 30' ;;
     esac
-    config_dir=/etc/opencapture
-    config=$config_dir/bridge-mode.conf
+    if [[ $2 == hdr-* ]]; then
+        if ! /usr/bin/grep -q -e '-opencapture$' /sys/module/v4l2loopback/version 2>/dev/null; then
+            printf 'HDR10 needs the OpenCapture HDR loopback package. Install it and restart Linux before selecting an HDR10 preset.\n' >&2
+            exit 1
+        fi
+        for label in 'OpenCapture HDR Conversion' 'OpenCapture SDR Preview'; do
+            if ! /usr/bin/grep -q -Fx -e "$label" /sys/class/video4linux/video*/name 2>/dev/null; then
+                printf 'The HDR loopbacks are unavailable. Restart Linux after installing the current OpenCapture HDR loopback package.\n' >&2
+                exit 1
+            fi
+        done
+    fi
     /usr/bin/install -d -m 755 "$config_dir"
     previous=
     if [[ -f $config ]]; then
@@ -62,6 +82,12 @@ if [[ $1 == capture-mode ]]; then
         exit 1
     fi
     exit 0
+fi
+
+if [[ $1 == hdr-map && $2 == on && -f $config ]] &&
+    /usr/bin/grep -q -F -e '--format p010' "$config"; then
+    printf 'Select an SDR capture preset before turning on hardware tone mapping.\n' >&2
+    exit 1
 fi
 
 restore_bridge() {

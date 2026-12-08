@@ -464,21 +464,22 @@ impl Default for CaptureOptions {
     }
 }
 
+#[cfg(all(any(target_os = "linux", test), target_pointer_width = "64"))]
+const V4L2_PIX_OFFSET: usize = 8;
+#[cfg(all(any(target_os = "linux", test), not(target_pointer_width = "64")))]
+const V4L2_PIX_OFFSET: usize = 4;
+
 /// Build the 208-byte (64-bit) or 204-byte (32-bit) Linux `struct v4l2_format`
 /// buffer for `V4L2_BUF_TYPE_VIDEO_OUTPUT`.
-pub fn build_v4l2_output_format(
+#[cfg(any(target_os = "linux", test))]
+fn build_v4l2_output_format(
     width: u16,
     height: u16,
     format: CaptureFormat,
     sizeimage: u32,
 ) -> Vec<u8> {
-    #[cfg(target_pointer_width = "64")]
-    const STRUCT_LEN: usize = 208;
-    #[cfg(not(target_pointer_width = "64"))]
-    const STRUCT_LEN: usize = 204;
-
-    let pix_offset = if STRUCT_LEN == 208 { 8 } else { 4 };
-    let mut buf = vec![0u8; STRUCT_LEN];
+    let pix_offset = V4L2_PIX_OFFSET;
+    let mut buf = vec![0u8; pix_offset + 200];
     // type = V4L2_BUF_TYPE_VIDEO_OUTPUT (2)
     buf[0..4].copy_from_slice(&2u32.to_ne_bytes());
     // fmt.pix.width, height
@@ -493,9 +494,22 @@ pub fn build_v4l2_output_format(
         .copy_from_slice(&format.bytes_per_line(width).to_ne_bytes());
     // fmt.pix.sizeimage
     buf[pix_offset + 20..pix_offset + 24].copy_from_slice(&sizeimage.to_ne_bytes());
-    // fmt.pix.colorspace = V4L2_COLORSPACE_REC709 (3) or JPEG (7)
-    let colorspace: u32 = if format == CaptureFormat::Mjpg { 7 } else { 3 };
+    // V4L2_COLORSPACE_REC709 (3), JPEG (7), or BT2020 (10).
+    let colorspace: u32 = match format {
+        CaptureFormat::Mjpg => 7,
+        CaptureFormat::P010 => 10,
+        _ => 3,
+    };
     buf[pix_offset + 24..pix_offset + 28].copy_from_slice(&colorspace.to_ne_bytes());
+    if format == CaptureFormat::P010 {
+        // The native HDR mode expects a PQ HDR10 HDMI source at limited range.
+        // Set priv to V4L2_PIX_FMT_PRIV_MAGIC and specify the extended fields.
+        let fields = [0xfeedcafeu32, 0, 6, 2, 7]; // priv, flags, BT.2020 matrix, limited range, PQ
+        for (index, value) in fields.iter().enumerate() {
+            let offset = pix_offset + 28 + index * 4;
+            buf[offset..offset + 4].copy_from_slice(&value.to_ne_bytes());
+        }
+    }
     buf
 }
 
@@ -514,6 +528,10 @@ pub(crate) mod platform {
     const VIDIOC_S_FMT: std::os::raw::c_ulong = 0xc0d0_5605;
     #[cfg(not(target_pointer_width = "64"))]
     const VIDIOC_S_FMT: std::os::raw::c_ulong = 0xc0cc_5605;
+    #[cfg(target_pointer_width = "64")]
+    const VIDIOC_TRY_FMT: std::os::raw::c_ulong = 0xc0d0_5640;
+    #[cfg(not(target_pointer_width = "64"))]
+    const VIDIOC_TRY_FMT: std::os::raw::c_ulong = 0xc0cc_5640;
 
     const VIDIOC_S_PARM: std::os::raw::c_ulong = 0xc0cc_5616;
 
@@ -535,6 +553,39 @@ pub(crate) mod platform {
         STOP_REQUESTED.load(Ordering::Relaxed)
     }
 
+    fn check_hdr_format(path: &str, requested: &[u8], actual: &[u8]) -> io::Result<()> {
+        let offset = V4L2_PIX_OFFSET;
+        if actual[offset..offset + 12] != requested[offset..offset + 12]
+            || actual[offset + 16..offset + 24] != requested[offset + 16..offset + 24]
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("{path} did not accept the requested P010 frame layout. HDR10 requires a P010-capable loopback driver and an available video device."),
+            ));
+        }
+        if actual[offset + 24..offset + 32] != requested[offset + 24..offset + 32]
+            || actual[offset + 36..offset + 48] != requested[offset + 36..offset + 48]
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("{path} did not preserve the BT.2020/PQ HDR10 colorimetry."),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn probe_hdr_output(path: &str, width: u16, height: u16) -> io::Result<()> {
+        let file = OpenOptions::new().read(true).write(true).open(path)?;
+        let sizeimage = u32::from(width) * u32::from(height) * 3;
+        let requested = build_v4l2_output_format(width, height, CaptureFormat::P010, sizeimage);
+        let mut actual = requested.clone();
+        let rc = unsafe { ioctl(file.as_raw_fd(), VIDIOC_TRY_FMT, actual.as_mut_ptr()) };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        check_hdr_format(path, &requested, &actual)
+    }
+
     pub fn open_v4l2_output(
         path: &str,
         width: u16,
@@ -551,9 +602,13 @@ pub(crate) mod platform {
             .custom_flags(flags)
             .open(path)?;
         let mut fmt_buf = build_v4l2_output_format(width, height, format, sizeimage);
+        let requested_hdr = (format == CaptureFormat::P010).then(|| fmt_buf.clone());
         let rc = unsafe { ioctl(file.as_raw_fd(), VIDIOC_S_FMT, fmt_buf.as_mut_ptr()) };
         if rc < 0 {
             return Err(io::Error::last_os_error());
+        }
+        if let Some(requested) = requested_hdr {
+            check_hdr_format(path, &requested, &fmt_buf)?;
         }
 
         // Best-effort VIDIOC_S_PARM for output framerate
@@ -574,6 +629,12 @@ pub(crate) mod platform {
     pub fn install_signal_handlers() {}
     pub fn stop_requested() -> bool {
         false
+    }
+    pub fn probe_hdr_output(_path: &str, _width: u16, _height: u16) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "--v4l2-out is only supported on Linux",
+        ))
     }
     pub fn open_v4l2_output(
         _path: &str,
@@ -713,14 +774,13 @@ impl StreamHandle {
 
     fn negotiate_vs(
         &self,
-        format_index: u8,
-        frame_index: u8,
+        mode: &UvcVideoMode,
         interval_100ns: u32,
     ) -> Result<(u32, u32), ElgatoError> {
         let mut ctrl = [0u8; 26];
         ctrl[0] = 0x01; // bmHint: dwFrameInterval
-        ctrl[2] = format_index;
-        ctrl[3] = frame_index;
+        ctrl[2] = mode.format_index;
+        ctrl[3] = mode.frame_index;
         ctrl[4..8].copy_from_slice(&interval_100ns.to_le_bytes());
 
         let w_index = self.vs_interface as u16;
@@ -750,6 +810,13 @@ impl StreamHandle {
             return Err(ElgatoError::UvcTransfer(format!(
                 "VS_PROBE GET_CUR short response: {n} bytes"
             )));
+        }
+        if mode.format == CaptureFormat::P010
+            && (ctrl[2] != mode.format_index || ctrl[3] != mode.frame_index)
+        {
+            return Err(ElgatoError::UvcTransfer(
+                "The 4K X did not negotiate the requested HDR10 (P010) mode".into(),
+            ));
         }
 
         self.handle
@@ -947,12 +1014,13 @@ struct WorkerStats {
 
 /// Run high-throughput Bulk USB capture on the Elgato 4K X.
 pub fn run_capture(opts: &CaptureOptions) -> Result<(), Box<dyn std::error::Error>> {
-    run_capture_with_preview(opts, None)
+    run_capture_with_preview(opts, None, false)
 }
 
 pub(crate) fn run_capture_with_preview(
     opts: &CaptureOptions,
     preview: Option<&str>,
+    require_preview: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if opts.urb_count == 0 || opts.urb_size < 16 * 1024 {
         return Err("URB count must be >= 1 and URB size >= 16384 bytes".into());
@@ -964,7 +1032,7 @@ pub(crate) fn run_capture_with_preview(
 
     let mut stream_handle = StreamHandle::open(&info, false)?;
     let (negotiated_frame_bytes, payload_bytes) =
-        stream_handle.negotiate_vs(mode.format_index, mode.frame_index, interval)?;
+        stream_handle.negotiate_vs(mode, interval)?;
 
     let expected_bytes = opts.format.expected_frame_bytes(opts.width, opts.height);
     let fallback_frame_bytes = if negotiated_frame_bytes > 0 {
@@ -973,13 +1041,21 @@ pub(crate) fn run_capture_with_preview(
         mode.max_frame_bytes.max(4 * 1024 * 1024)
     };
     let sizeimage = expected_bytes.unwrap_or(fallback_frame_bytes as usize) as u32;
-    let mut preview_writer = preview.and_then(|dev| {
-        platform::open_v4l2_output(
+    let mut preview_writer = match preview {
+        Some(dev) => match platform::open_v4l2_output(
             dev, opts.width, opts.height, opts.format, sizeimage, interval, true,
-        )
-        .map_err(|err| eprintln!("Desktop video output unavailable on {dev}: {err}"))
-        .ok()
-    });
+        ) {
+            Ok(file) => Some(file),
+            Err(error) if require_preview => {
+                return Err(format!("HDR conversion output unavailable on {dev}: {error}").into());
+            }
+            Err(error) => {
+                eprintln!("Desktop video output unavailable on {dev}: {error}");
+                None
+            }
+        },
+        None => None,
+    };
 
     let mut raw_writer: Option<Box<dyn Write + Send>> = match &opts.output {
         CaptureOutput::Benchmark => None,
@@ -1066,6 +1142,13 @@ pub(crate) fn run_capture_with_preview(
                             match writer.write(frame) {
                                 Ok(size) if size == frame.len() => {}
                                 Err(err) if matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
+                                result if require_preview => {
+                                    if io_err.is_none() {
+                                        io_err = Some(result.err().unwrap_or_else(|| {
+                                            io::Error::new(io::ErrorKind::WriteZero, "Incomplete HDR conversion frame")
+                                        }));
+                                    }
+                                }
                                 result => {
                                     eprintln!("Desktop video output stopped: {result:?}");
                                     preview_writer = None;
@@ -1148,7 +1231,7 @@ pub(crate) fn run_capture_with_preview(
             drop(pool);
             let _ = tx.send(PacketMsg::Flush);
             stream_handle.reset_config_and_reclaim()?;
-            stream_handle.negotiate_vs(mode.format_index, mode.frame_index, interval)?;
+            stream_handle.negotiate_vs(mode, interval)?;
             transfer_ctx.raw_bytes = 0;
             transfer_ctx.first_data_at = None;
             transfer_ctx.stop = false;
@@ -1343,5 +1426,21 @@ mod tests {
             u32::from_ne_bytes(buf[pix_off + 20..pix_off + 24].try_into().unwrap()),
             12_441_600
         );
+    }
+
+    #[test]
+    fn v4l2_p010_output_retains_10_bit_layout_and_hdr10_colorimetry() {
+        let requested_size = 3840 * 2160 * 3;
+        let buf = build_v4l2_output_format(3840, 2160, CaptureFormat::P010, requested_size);
+        let pix = &buf[V4L2_PIX_OFFSET..];
+        let field = |offset: usize| u32::from_ne_bytes(pix[offset..offset + 4].try_into().unwrap());
+        assert_eq!(&pix[8..12], b"P010");
+        assert_eq!(field(16), 7680);
+        assert_eq!(field(20), requested_size);
+        assert_eq!(field(24), 10); // V4L2_COLORSPACE_BT2020
+        assert_eq!(field(28), 0xfeedcafe); // V4L2_PIX_FMT_PRIV_MAGIC
+        assert_eq!(field(36), 6); // V4L2_YCBCR_ENC_BT2020
+        assert_eq!(field(40), 2); // V4L2_QUANTIZATION_LIM_RANGE
+        assert_eq!(field(44), 7); // V4L2_XFER_FUNC_SMPTE2084
     }
 }

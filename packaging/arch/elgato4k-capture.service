@@ -1,10 +1,12 @@
 [Unit]
 Description=OpenCapture 4K X capture bridge
 After=systemd-modules-load.service systemd-udevd.service
+Wants=opencapture-hdr-obs.service
 
 [Service]
 ExecStartPre=/usr/bin/modprobe v4l2loopback
 EnvironmentFile=-/etc/opencapture/bridge-mode.conf
+Environment=OPENCAPTURE_HDR_OBS=1
 ExecStart=/usr/bin/elgato4k-linux --daemon $OPENCAPTURE_MODE
 Restart=always
 RestartSec=2

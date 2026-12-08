@@ -17,20 +17,39 @@ upgrade, reboot once to load the new preview device. The package backs up the
 stock files from the legacy CLI installer and preserves the capture settings.
 Device settings use the desktop administrator prompt.
 
-Use **Device settings** to choose an automatic or fixed SDR capture preset
+Use **Device settings** to choose an automatic or fixed capture preset
 for both OpenCapture and OBS. Applying a preset restarts the bridge. Choose
 **Automatic** to return to the bridge's normal configuration.
 
 Press **Record** to save video and available HDMI audio. The toolbar shows the
 elapsed time and current file size. **Recording settings** lets you choose the
-save folder, video quality, and container for the next recording. MKV uses
-H.264 and Opus. MP4 uses H.264 and AAC.
+save folder, video quality, and container for the next recording. SDR uses
+H.264 and HDR10 uses HEVC Main 10. MKV uses Opus audio and MP4 uses AAC audio.
 
 Use **Snapshot** to save a PNG at the bridge's video resolution, including
 during a recording. **Library** lists recent recordings and snapshots in your
 current save folder and opens them with your default apps. Turn on **Monitor**
 to listen to HDMI audio through your desktop output. The monitoring volume
 only changes local playback. Press **F11** to enlarge the preview.
+
+### Capture HDR10 from the 4K X
+
+1. Use your graphical package manager to install the
+   [OpenCapture HDR loopback companion](packaging/arch/hdr-loopback/README.md)
+   and restart Linux.
+2. Set the HDMI source to HDR10. In **Device settings**, select **Automatic
+   HDR10** or a fixed HDR10 preset and apply it. The bridge disables hardware
+   tone mapping for HDR10 capture. 4K30, 1440p60, and 1080p120 HDR10 need the
+   10 Gbps USB mode. See the [4K X capture format matrix](https://help.elgato.com/hc/en-us/articles/23479175821069-Elgato-Game-Capture-4K-X-Supported-Resolutions-and-Frame-Rates).
+3. Use **Record** to save 10-bit BT.2020/PQ video. The app preview, PNG
+   snapshots, and standard OBS bridge use an SDR tone map. The HDR recording
+   keeps the original dynamic range. Mastering display and light-level metadata
+   are preserved when supplied in the input caps. The 4K X bridge currently
+   labels the P010 signal as PQ based on the selected HDR10 preset.
+
+To use the card's hardware HDR-to-SDR conversion, select an SDR preset and
+apply **HDR to SDR tone mapping · On**. An applied device setting restarts the
+system bridge and can interrupt preview and OBS.
 
 ## Desktop roadmap
 

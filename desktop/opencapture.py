@@ -13,6 +13,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Gst", "1.0")
 from gi.repository import Gio, GLib, Gst, Gtk, Pango
 
+from hdr import encoder_options, is_hdr10
 from recordings import show_recordings
 from snapshot import save_snapshot
 from workspace import CSS, build_workspace
@@ -20,14 +21,24 @@ from workspace import CSS, build_workspace
 Gst.init(None)
 
 BRIDGE_LABEL = "OpenCapture Preview"
+SDR_PREVIEW_LABEL = "OpenCapture SDR Preview"
+HDR_PREVIEW_READY = Path("/run/opencapture-hdr-obs/preview-ready")
 QUALITY = {"compact": ("Compact", 28), "balanced": ("Balanced", 23), "high": ("High quality", 18)}
-FORMATS = {"mkv": "MKV · H.264 / Opus", "mp4": "MP4 · H.264 / AAC"}
+FORMATS = {"mkv": "MKV", "mp4": "MP4"}
+AUDIO_CODECS = {"mkv": "Opus", "mp4": "AAC"}
 DEVICE_ACTIONS = (
     ("Restart capture bridge", ("restart",)),
     ("Capture preset · Automatic", ("capture-mode", "auto")),
     ("Capture preset · 1080p60 SDR", ("capture-mode", "1080p60")),
     ("Capture preset · 1440p60 SDR", ("capture-mode", "1440p60")),
     ("Capture preset · 4K60 SDR", ("capture-mode", "2160p60")),
+    ("Capture preset · Automatic HDR10", ("capture-mode", "hdr-auto")),
+    ("Capture preset · 720p120 HDR10", ("capture-mode", "hdr-720p120")),
+    ("Capture preset · 1080p60 HDR10", ("capture-mode", "hdr-1080p60")),
+    ("Capture preset · 1080p120 HDR10 (10 Gbps)", ("capture-mode", "hdr-1080p120")),
+    ("Capture preset · 1440p30 HDR10", ("capture-mode", "hdr-1440p30")),
+    ("Capture preset · 1440p60 HDR10 (10 Gbps)", ("capture-mode", "hdr-1440p60")),
+    ("Capture preset · 4K30 HDR10 (10 Gbps)", ("capture-mode", "hdr-2160p30")),
     ("HDMI range · Automatic", ("hdmi-range", "auto")),
     ("HDMI range · Expand", ("hdmi-range", "expand")),
     ("HDMI range · Shrink", ("hdmi-range", "shrink")),
@@ -40,20 +51,30 @@ DEVICE_ACTIONS = (
     ("USB mode · 10 Gbps", ("usb-speed", "10g")),
 )
 VIDEO_PIPELINE = (
-    "v4l2src name=input io-mode=mmap ! queue ! decodebin ! videoconvert"
+    "v4l2src name=input io-mode=mmap ! queue ! decodebin"
+)
+DISPLAY_CHAIN = (
+    " ! queue leaky=downstream max-size-buffers=2 ! videorate drop-only=true max-rate=30"
+    " ! videoconvertscale ! video/x-raw,width=960,height=540,pixel-aspect-ratio=1/1{format}"
+    # Keep the scaled frames in system memory for virtual display drivers.
+    " ! identity drop-allocation=true ! gtk4paintablesink name=screen sync=false async=false"
 )
 
 
-def bridge_device():
+def loopback_device(label):
     for entry in sorted(Path("/sys/class/video4linux").glob("video*")):
         try:
-            if (entry / "name").read_text().strip() == BRIDGE_LABEL:
+            if (entry / "name").read_text().strip() == label:
                 candidate = Path("/dev") / entry.name
                 if candidate.exists():
                     return str(candidate)
         except OSError:
             continue
     return None
+
+
+def bridge_device():
+    return loopback_device(BRIDGE_LABEL)
 
 
 def preview_can_read(device):
@@ -110,6 +131,9 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.last_sample = time.monotonic()
         self.last_video = self.last_audio = 0.0
         self.mode = ""
+        self.hdr_input = False
+        self.tonemapped_preview = None
+        self.tonemapped_retry_after = 0.0
         self.retry_after = 0.0
         self.bridge_state = {}
         self.bridge_check_after = 0.0
@@ -196,7 +220,11 @@ class CaptureWindow(Gtk.ApplicationWindow):
                 pass
 
     def sync_preferences(self):
-        self.record_profile.set_label(f"{FORMATS[self.container]}\n{QUALITY[self.quality][0]}")
+        video_codec = "HEVC Main 10 · HDR10" if self.hdr_input else "H.264 · SDR"
+        self.record_profile.set_label(
+            f"{FORMATS[self.container]} · {AUDIO_CODECS[self.container]}\n"
+            f"{video_codec}\n{QUALITY[self.quality][0]}"
+        )
         self.destination_label.set_label(str(self.folder))
 
     def show_recording_settings(self, _button):
@@ -227,7 +255,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
 
             select.connect("notify::selected", changed)
             content.append(select)
-        details = Gtk.Label(label="Applies to the next recording. The OBS bridge keeps its current mode.",
+        details = Gtk.Label(label="HDR10 signals use 10-bit HEVC. SDR signals use H.264.",
                             wrap=True, xalign=0)
         content.append(details)
         folder = Gtk.Label(label=str(self.folder), wrap=True, selectable=True, xalign=0)
@@ -267,6 +295,8 @@ class CaptureWindow(Gtk.ApplicationWindow):
             f"Service result: {self.bridge_state.get('Result', 'Unknown')}",
             f"Preview device: {bridge_device() or 'Unavailable'}",
             f"Video mode: {self.mode or 'Waiting for frames'}",
+            f"Dynamic range: {'HDR10 capture' if self.hdr_input else 'SDR capture'}"
+            if self.mode else "Dynamic range: Waiting for frames",
             f"HDMI audio: {self.audio or 'Unavailable'}",
             f"Recording folder: {self.folder}",
         ]
@@ -401,7 +431,8 @@ class CaptureWindow(Gtk.ApplicationWindow):
             getattr(content, f"set_margin_{side}")(18)
         dialog.set_child(content)
         warning = Gtk.Label(
-            label="Applying a change interrupts capture in OpenCapture and OBS. End any recording first.",
+            label="Applying a change interrupts capture in OpenCapture and OBS. End any recording first.\n\n"
+                  "Enable HDR on your HDMI source before choosing an HDR10 preset.",
             xalign=0, wrap=True,
         )
         content.append(warning)
@@ -487,6 +518,8 @@ class CaptureWindow(Gtk.ApplicationWindow):
                 Thread(target=self.encode_snapshot, args=(sample, destination)).start()
         source = getattr(self, target)
         if source:
+            if not sample.get_caps().is_equal(source.get_property("caps")):
+                return Gst.FlowReturn.OK
             incoming = sample.get_buffer()
             segment = sample.get_segment()
             pts = Gst.CLOCK_TIME_NONE
@@ -506,12 +539,10 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.audio = hdmi_audio()
         description = (
             VIDEO_PIPELINE + " ! video/x-raw ! tee name=video"
-            " video. ! queue leaky=downstream max-size-buffers=2 ! videorate drop-only=true max-rate=30"
-            " ! videoconvertscale ! video/x-raw,format=BGRA,width=960,height=540,pixel-aspect-ratio=1/1"
-            # Keep the scaled frames in system memory for virtual display drivers.
-            " ! identity drop-allocation=true"
-            " ! gtk4paintablesink name=screen sync=false async=false"
-            " video. ! queue leaky=downstream max-size-buffers=2"
+            " video. ! valve name=raw_screen drop-mode=forward-sticky-events"
+            # Keep the source color space and bit depth for GTK's display color management.
+            + DISPLAY_CHAIN.format(format="")
+            + " video. ! queue leaky=downstream max-size-buffers=2"
             " ! appsink name=frames emit-signals=true sync=false async=false max-buffers=2 drop=true"
         )
         if self.audio:
@@ -538,14 +569,49 @@ class CaptureWindow(Gtk.ApplicationWindow):
 
     def stop_preview(self):
         self.stop_monitor()
+        self.stop_tonemapped_preview()
         if self.preview:
             self.dispose_pipeline(self.preview)
             self.preview = None
         self.device = self.audio = None
         self.mode = ""
+        self.hdr_input = False
+        self.sync_preferences()
         self.last_audio = 0.0
         self.picture.set_paintable(None)
         self.meter.set_value(0)
+
+    def update_tonemapped_preview(self, now):
+        if not self.hdr_input or not HDR_PREVIEW_READY.is_file():
+            self.stop_tonemapped_preview()
+            return
+        if self.tonemapped_preview or now < self.tonemapped_retry_after:
+            return
+        device = loopback_device(SDR_PREVIEW_LABEL)
+        if not preview_can_read(device):
+            return
+        self.tonemapped_retry_after = now + 5
+        try:
+            pipeline = Gst.parse_launch(
+                "v4l2src name=input io-mode=mmap ! video/x-raw,format=I420"
+                + DISPLAY_CHAIN.format(format=",format=BGRA")
+            )
+            pipeline.get_by_name("input").set_property("device", device)
+            self.watch(pipeline)
+        except (GLib.Error, RuntimeError) as err:
+            self.note.set_label(f"SDR preview unavailable. {err}")
+            return
+        self.tonemapped_preview = pipeline
+        self.preview.get_by_name("raw_screen").set_property("drop", True)
+        self.picture.set_paintable(pipeline.get_by_name("screen").get_property("paintable"))
+
+    def stop_tonemapped_preview(self):
+        if self.tonemapped_preview:
+            self.dispose_pipeline(self.tonemapped_preview)
+            self.tonemapped_preview = None
+            if self.preview:
+                self.preview.get_by_name("raw_screen").set_property("drop", False)
+                self.picture.set_paintable(self.preview.get_by_name("screen").get_property("paintable"))
 
     def tick(self):
         device = bridge_device()
@@ -570,12 +636,21 @@ class CaptureWindow(Gtk.ApplicationWindow):
         receiving = bool(self.preview and fps > 0)
         self.empty_preview.set_visible(not receiving)
         if receiving:
-            caps = self.preview.get_by_name("input").get_static_pad("src").get_current_caps()
+            caps = self.preview.get_by_name("frames").get_static_pad("sink").get_current_caps()
             if caps:
                 mode = caps.get_structure(0)
                 self.mode = f"{mode.get_value('width')} × {mode.get_value('height')}"
+                hdr = is_hdr10(caps)
+                if hdr != self.hdr_input:
+                    self.hdr_input = hdr
+                    self.sync_preferences()
+                if self.record_input and not caps.is_equal(self.record_input.get_property("caps")):
+                    self.stop_recording()
             self.status.set_label(self.mode)
-            self.signal_detail.set_label(f"{fps:.0f} fps received")
+            self.update_tonemapped_preview(now)
+            dynamic_range = "HDR10" if self.hdr_input else "SDR"
+            preview_info = "\nTone-mapped SDR preview" if self.tonemapped_preview else ""
+            self.signal_detail.set_label(f"{fps:.0f} fps received · {dynamic_range}{preview_info}")
         else:
             status, hint = self.waiting_for_video(device)
             self.status.set_label(status)
@@ -618,13 +693,20 @@ class CaptureWindow(Gtk.ApplicationWindow):
                 if self.container == "mp4" else "opusenc perfect-timestamp=true"
             )
             quantizer = QUALITY[self.quality][1]
+            hdr = is_hdr10(caps)
+            video_encoder = (
+                "video/x-raw,format=I420_10LE ! x265enc name=video_encoder speed-preset=ultrafast"
+                " tune=zerolatency ! video/x-h265,profile=main-10 ! h265parse"
+                if hdr else
+                "video/x-raw,format=I420 ! x264enc speed-preset=ultrafast tune=zerolatency"
+                f" pass=qual quantizer={quantizer} ! h264parse"
+            )
+            video_caps = " ! video/x-h265,stream-format=hvc1" if hdr and self.container == "mp4" else ""
             pipeline = Gst.parse_launch(
                 "appsrc name=input is-live=true format=time max-buffers=8"
                 " max-bytes=0 leaky-type=downstream"
                 " ! videorate skip-to-first=true max-duplication-time=250000000 ! videoconvert"
-                " ! video/x-raw,format=I420 ! x264enc speed-preset=ultrafast tune=zerolatency"
-                f" pass=qual quantizer={quantizer}"
-                " ! h264parse ! queue ! mux.video_0"
+                f" ! {video_encoder}{video_caps} ! queue ! mux.video_0"
                 f" {muxer} name=mux ! filesink name=file"
                 + (" appsrc name=audio is-live=true format=time max-buffers=32"
                    " max-bytes=0 leaky-type=downstream ! audiorate skip-to-first=true tolerance=1000000"
@@ -633,6 +715,8 @@ class CaptureWindow(Gtk.ApplicationWindow):
             )
             source = pipeline.get_by_name("input")
             source.set_property("caps", caps)
+            if hdr:
+                pipeline.get_by_name("video_encoder").set_property("option-string", encoder_options(caps, quantizer))
             pipeline.get_by_name("file").set_property("location", str(partial))
             audio = pipeline.get_by_name("audio")
             if audio:
@@ -718,6 +802,10 @@ class CaptureWindow(Gtk.ApplicationWindow):
             elif pipeline == self.monitor_pipeline:
                 self.stop_monitor()
                 self.note.set_label(f"Audio monitor stopped. {error.message}")
+            elif pipeline == self.tonemapped_preview:
+                self.stop_tonemapped_preview()
+                self.note.set_label(f"SDR preview interrupted. {error.message}")
+                self.tonemapped_retry_after = time.monotonic() + 5
             elif pipeline == self.preview:
                 if self.recording:
                     self.stop_recording()

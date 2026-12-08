@@ -1,0 +1,95 @@
+diff --git a/v4l2loopback.c b/v4l2loopback.c
+--- a/v4l2loopback.c
++++ b/v4l2loopback.c
+@@ -81,10 +81,10 @@
+ 	      "Anton Novikov"
+ 	      "et al.");
+ #ifdef SNAPSHOT_VERSION
+-MODULE_VERSION(__stringify(SNAPSHOT_VERSION));
++MODULE_VERSION(__stringify(SNAPSHOT_VERSION) "-opencapture");
+ #else
+ MODULE_VERSION("" __stringify(V4L2LOOPBACK_VERSION_MAJOR) "." __stringify(
+-	V4L2LOOPBACK_VERSION_MINOR) "." __stringify(V4L2LOOPBACK_VERSION_BUGFIX));
++	V4L2LOOPBACK_VERSION_MINOR) "." __stringify(V4L2LOOPBACK_VERSION_BUGFIX) "-opencapture");
+ #endif
+ MODULE_LICENSE("GPL");
+
+@@ -506,6 +506,15 @@
+ 	f->width = width;
+ 	f->height = height;
+
++#ifdef V4L2_PIX_FMT_P010
++	if (fmt->fourcc == V4L2_PIX_FMT_P010) {
++		/* 16-bit Y and interleaved CbCr at half height. */
++		f->bytesperline = width * 2;
++		f->sizeimage = f->bytesperline * (height + height / 2);
++		return;
++	}
++#endif
++
+ 	if (fmt->flags & FORMAT_FLAGS_PLANAR) {
+ 		f->bytesperline = width; /* Y plane */
+ 		f->sizeimage = (width * height * fmt->depth) >> 3;
+@@ -534,6 +543,15 @@
+ 		height = V4L2LOOPBACK_SIZE_DEFAULT_HEIGHT;
+ 	width = clamp_val(width, minwidth, maxwidth);
+ 	height = clamp_val(height, minheight, maxheight);
++
++#ifdef V4L2_PIX_FMT_P010
++	if (pixelformat == V4L2_PIX_FMT_P010) {
++		width = min(ALIGN(width, 2), round_down(maxwidth, 2));
++		height = min(ALIGN(height, 2), round_down(maxheight, 2));
++		if (width < minwidth || height < minheight)
++			return -EINVAL;
++	}
++#endif
+
+ 	/* sets: width,height,pixelformat,bytesperline,sizeimage */
+ 	if (!(V4L2_TYPE_IS_MULTIPLANAR(fmt0.type))) {
+@@ -903,7 +921,8 @@
+ 	struct v4l2_loopback_device *dev = v4l2loopback_getdevice(file);
+ 	struct v4l2_loopback_opener *opener = v4l2l_f_to_opener(file, fh);
+ 	int device_nr = v4l2loopback_get_vdev_nr(dev->vdev);
+-	__u32 capabilities = V4L2_CAP_STREAMING | V4L2_CAP_READWRITE;
++	__u32 capabilities = V4L2_CAP_STREAMING | V4L2_CAP_READWRITE |
++			     V4L2_CAP_EXT_PIX_FORMAT;
+
+ 	strscpy(cap->driver, "v4l2 loopback", sizeof(cap->driver));
+ 	snprintf(cap->card, sizeof(cap->card), "%s", dev->card_label);
+@@ -1161,7 +1180,8 @@
+ 		if (result < 0)
+ 			goto exit_s_fmt_free;
+ 	}
+-	if (changed) {
++	/* A new producer may use the same dimensions with new colorimetry. */
++	if (changed || has_no_owners(dev)) {
+ 		dev->pix_format = f->fmt.pix;
+ 		dev->pix_format_has_valid_sizeimage =
+ 			v4l2l_pix_format_has_valid_sizeimage(f);
+@@ -2689,7 +2709,7 @@
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 7, 0)
+ 	vdev->device_caps = V4L2_CAP_DEVICE_CAPS | V4L2_CAP_VIDEO_CAPTURE |
+ 			    V4L2_CAP_VIDEO_OUTPUT | V4L2_CAP_READWRITE |
+-			    V4L2_CAP_STREAMING;
++			    V4L2_CAP_STREAMING | V4L2_CAP_EXT_PIX_FORMAT;
+ #endif
+
+ 	if (debug > 1)
+diff --git a/v4l2loopback_formats.h b/v4l2loopback_formats.h
+--- a/v4l2loopback_formats.h
++++ b/v4l2loopback_formats.h
+@@ -311,6 +311,14 @@
+ 		.flags = FORMAT_FLAGS_PLANAR,
+ 	},
+ #endif /* V4L2_PIX_FMT_NV12 */
++#ifdef V4L2_PIX_FMT_P010
++	{
++		.name = "10-bit Y/CbCr 4:2:0 (P010)",
++		.fourcc = V4L2_PIX_FMT_P010,
++		.depth = 24,
++		.flags = FORMAT_FLAGS_PLANAR,
++	},
++#endif /* V4L2_PIX_FMT_P010 */
+
+ /* here come the compressed formats */
+
