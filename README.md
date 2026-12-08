@@ -65,9 +65,11 @@ audio as a separate audio input.
 To change the shared preset, open **Device settings**, select **Capture preset**
 and a new value, then select **Apply setting**. End any recording before
 applying a change. If OBS holds the old loopback format, close the app
-using that input so the bridge can retry. High-rate SDR presets include
-1080p240, 1440p144, and 4K144 over MJPEG when advertised by the card. Set the
-matching OBS source format and recording frame rate.
+using that input so the bridge can retry. On a 5 Gbps link, 4K SDR options
+include uncompressed 4K30 or 4K60, 4K120, and 4K144 over MJPEG when advertised
+by the card. Uncompressed 4K60 and the highest HDR10 presets require a 10 Gbps
+link. OpenCapture checks known USB speeds before applying those presets. Set
+the matching OBS source format and recording frame rate.
 [Elgato's capture format matrix](https://help.elgato.com/hc/en-us/articles/23479175821069-Elgato-Game-Capture-4K-X-Supported-Resolutions-and-Frame-Rates)
 
 Open **Diagnostics** and select **USB modes** to see which formats,

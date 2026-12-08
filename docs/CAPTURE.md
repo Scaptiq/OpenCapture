@@ -6,7 +6,7 @@ hardware, firmware, USB link or recording application does not support.
 
 ## 1. Diagnose on the capture host
 
-In OpenCapture, open **Diagnostics** and select **Advertised USB modes**.
+In OpenCapture, open **Diagnostics** and select **USB modes**.
 The report includes the negotiated link and the formats, sizes, and frame
 rates from the device's cached UVC descriptors. The **Capture** tab shows
 the app's received frame rate. The same USB report is available through

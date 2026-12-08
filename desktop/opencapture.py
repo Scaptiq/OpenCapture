@@ -75,7 +75,9 @@ CAPTURE_PRESETS = {
     "1440p60": "1440p60 SDR",
     "1440p120": "1440p120 SDR (MJPEG)",
     "1440p144": "1440p144 SDR (MJPEG)",
-    "2160p60": "4K60 SDR",
+    "2160p30": "4K30 SDR",
+    "2160p60": "4K60 SDR (10 Gbps)",
+    "2160p60-mjpeg": "4K60 SDR (MJPEG)",
     "2160p120": "4K120 SDR (MJPEG)",
     "2160p144": "4K144 SDR (MJPEG)",
     "hdr-auto": "Automatic HDR10",
@@ -86,6 +88,7 @@ CAPTURE_PRESETS = {
     "hdr-1440p60": "1440p60 HDR10 (10 Gbps)",
     "hdr-2160p30": "4K30 HDR10 (10 Gbps)",
 }
+TEN_GIGABIT_PRESETS = {"2160p60", "hdr-1080p120", "hdr-1440p60", "hdr-2160p30"}
 DEVICE_SETTINGS = (
     ("Capture preset", "capture-mode", CAPTURE_PRESETS,
      "Enable HDR on your HDMI source before choosing an HDR10 preset."),
@@ -158,6 +161,8 @@ def configured_capture_preset(service, path=BRIDGE_MODE, legacy_path=LEGACY_CAPT
             color, size, fps = mode.groups()
             key = ("hdr-" if color == "p010" else "") + size.split("x")[1] + "p" + fps
             is_mjpeg = color == "mjpg"
+            if is_mjpeg and key == "2160p60":
+                key = "2160p60-mjpeg"
     if key in {"auto", "hdr-auto"}:
         try:
             legacy = legacy_path.read_text().splitlines()
@@ -276,15 +281,33 @@ def obs_diagnostics(kernel, systemd_output, module_path):
     return "\n".join(info)
 
 
-def usb_card():
+def usb_cards():
     for node in Path("/sys/bus/usb/devices").glob("*"):
         try:
             vendor = int((node / "idVendor").read_text(), 16)
             if vendor == ELGATO_VENDOR_ID and int((node / "idProduct").read_text(), 16) in ELGATO_4K_X_PRODUCTS:
-                return node
+                yield node
         except (OSError, ValueError):
             continue
-    return None
+
+
+def usb_card():
+    return next(usb_cards(), None)
+
+
+def preset_link_issue(preset, bridge):
+    if preset not in TEN_GIGABIT_PRESETS or bridge.get("FragmentPath") != BRIDGE_UNIT or bridge.get("DropInPaths"):
+        return ""
+    cards = tuple(usb_cards())
+    if len(cards) != 1:
+        return ""
+    try:
+        speed = int(sysfs_text(cards[0] / "speed"))
+    except ValueError:
+        return ""
+    if 0 < speed < 10000:
+        return f"This preset needs a 10 Gbps USB link. The 4K X is connected at {speed} Mbps."
+    return ""
 
 
 def hdmi_audio(expected_device=None):
@@ -890,18 +913,32 @@ class CaptureWindow(Gtk.ApplicationWindow):
         if self.recording:
             result.set_label("Stop the recording to change device settings.")
 
+        def selected_value():
+            _label, flag, choices, description = DEVICE_SETTINGS[settings.get_selected()]
+            position = options.get_selected()
+            value = tuple(choices)[position - 1] if 0 < position <= len(choices) else None
+            return flag, value, description
+
         def update_controls(*_args):
+            flag, value, description = selected_value()
+            issue = preset_link_issue(value, self.bridge_state) if flag == "capture-mode" else ""
             available = not self.control_pending and not self.recording
             settings.set_sensitive(available)
             options.set_sensitive(available)
             restart.set_sensitive(available)
-            button.set_sensitive(bool(available and options.get_selected_item() and options.get_selected() > 0))
+            button.set_sensitive(bool(available and value and not issue))
+            guidance.set_label(issue or description)
+
+        def refresh_controls():
+            if not dialog.get_visible():
+                return GLib.SOURCE_REMOVE
+            update_controls()
+            return GLib.SOURCE_CONTINUE
 
         def update_options(*_args):
-            _label, _flag, choices, description = DEVICE_SETTINGS[settings.get_selected()]
+            _label, _flag, choices, _description = DEVICE_SETTINGS[settings.get_selected()]
             options.set_model(Gtk.StringList.new(["Select a value", *choices.values()]))
             options.set_selected(0)
-            guidance.set_label(description)
             result.set_label("Stop the recording to change device settings." if self.recording else "")
             update_controls()
 
@@ -937,9 +974,9 @@ class CaptureWindow(Gtk.ApplicationWindow):
             process.communicate_utf8_async(None, None, finished)
 
         def apply(_button):
+            update_controls()
             if button.get_sensitive():
-                _label, flag, choices, _description = DEVICE_SETTINGS[settings.get_selected()]
-                value = tuple(choices)[options.get_selected() - 1]
+                flag, value, _description = selected_value()
                 request_control((flag, value))
 
         settings.connect("notify::selected", update_options)
@@ -948,6 +985,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         button.connect("clicked", apply)
         update_options()
         dialog.present()
+        GLib.timeout_add_seconds(2, refresh_controls)
 
     def watch(self, pipeline):
         bus = pipeline.get_bus()
