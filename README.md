@@ -22,7 +22,7 @@ The system bridge starts at boot so OBS can receive video with OpenCapture close
 | Record | H.264 SDR or HEVC Main 10 HDR in MKV or MP4, with HDMI audio and a local recording library |
 | Configure | Select capture presets, HDMI range, EDID source, hardware tone mapping, or USB speed. Enable or disable the 4K X's custom EDID preset. |
 | Diagnose | See advertised USB modes, negotiated link speed, decoded input rate, and recording frame counts |
-| Use OBS | Capture from the independent **Elgato 4K X (Bridge)** V4L2 source |
+| Use OBS | Capture from the independent bridge in SDR or native HDR10 |
 
 Choose **30 fps** or **60 fps** under **Signal → Preview rate** for the local
 preview. The limit applies to both SDR and tone-mapped HDR preview. The
@@ -39,7 +39,7 @@ recording keeps the source timestamps and can have a variable frame rate.
 
 One OpenCapture package installs and updates the desktop app with its capture
 library and HDR tools, device controls, diagnostics, the boot-time OBS bridge,
-and the HDR loopback driver.
+the native OBS HDR10 source, and the HDR loopback driver.
 
 1. Open the current preview and download the `opencapture-<version>-<release>-x86_64.pkg.tar.zst`
    file under **Assets**. [OpenCapture releases](https://github.com/Scaptiq/OpenCapture/releases)
@@ -71,6 +71,19 @@ need administrator access, the desktop presents an authentication dialog.
 Add **Video Capture Device (V4L2)** and select **Elgato 4K X (Bridge)**.
 The bridge runs independently of the desktop app. OBS can use the card's HDMI
 audio as a separate audio input.
+
+For native HDR10 video in the Arch or CachyOS package of OBS Studio 33 or later:
+
+1. Select an HDR10 capture preset in OpenCapture. The bridge keeps using the
+   saved preset when you close the app.
+2. Restart OBS after installing OpenCapture and add **OpenCapture HDR10** in
+   **Sources**. This source uses the HDR10 resolution and frame rate from the
+   bridge.
+3. In **Settings → Advanced → Video**, select **P010**, **Rec. 2100 (PQ)** and
+   **Limited**. Set the intended output resolution and frame rate in
+   **Settings → Video**, and select a 10-bit HEVC or AV1 recording encoder.
+   The standard V4L2 source above provides a tone-mapped SDR signal when an
+   HDR10 preset is active.
 
 To change the shared preset, open **Device settings**, select **Capture preset**
 and a new value, then select **Apply setting**. End any recording before

@@ -1,0 +1,314 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+
+#include <gst/app/gstappsink.h>
+#include <gst/video/video.h>
+#include <obs/obs-module.h>
+#include <obs/util/platform.h>
+#include <string.h>
+
+OBS_DECLARE_MODULE()
+
+#define HDR_LABEL "OpenCapture HDR Conversion"
+#define VIRTUAL_VIDEO "/sys/devices/virtual/video4linux"
+#define PULL_TIMEOUT (100 * GST_MSECOND)
+#define SIGNAL_TIMEOUT (3 * GST_SECOND)
+
+struct hdr_source {
+	obs_source_t *source;
+	GThread *worker;
+	GMutex mutex;
+	GCond wake;
+	bool visible;
+	bool closing;
+};
+
+static char *read_attribute(const char *node, const char *attribute)
+{
+	g_autofree char *path = g_build_filename(VIRTUAL_VIDEO, node, attribute, NULL);
+	char *value = NULL;
+
+	return g_file_get_contents(path, &value, NULL, NULL) ? g_strchomp(value) : NULL;
+}
+
+static char *active_mode(const char *node)
+{
+	g_autofree char *state = read_attribute(node, "state");
+	if (g_strcmp0(state, "capture") != 0)
+		return NULL;
+
+	char *mode = read_attribute(node, "format");
+	if (mode && g_str_has_prefix(mode, "P010:"))
+		return mode;
+	g_free(mode);
+	return NULL;
+}
+
+static char *find_bridge(char **mode)
+{
+	/* Only virtual nodes with the packaged bridge's name are candidates. */
+	g_autoptr(GDir) devices = g_dir_open(VIRTUAL_VIDEO, 0, NULL);
+	if (!devices)
+		return NULL;
+
+	const char *node;
+	while ((node = g_dir_read_name(devices))) {
+		if (!g_str_has_prefix(node, "video") || node[5] == '\0' ||
+		    strspn(node + 5, "0123456789") != strlen(node + 5))
+			continue;
+		g_autofree char *label = read_attribute(node, "name");
+		if (g_strcmp0(label, HDR_LABEL) != 0)
+			continue;
+		*mode = active_mode(node);
+		if (*mode)
+			return g_strdup(node);
+	}
+	return NULL;
+}
+
+static GstCaps *mode_caps(const char *mode)
+{
+	g_auto(GStrv) fields = g_strsplit_set(mode + strlen("P010:"), "x@/", 0);
+	const guint count = g_strv_length(fields);
+	if (count < 3 || count > 4)
+		return NULL;
+
+	guint64 values[4] = {0, 0, 0, 1};
+	for (guint i = 0; i < count; i++) {
+		if (!g_ascii_string_to_unsigned(fields[i], 10, 1, G_MAXINT, &values[i], NULL))
+			return NULL;
+	}
+	if (values[0] % 2 || values[1] % 2)
+		return NULL;
+
+	return gst_caps_new_simple("video/x-raw", "format", G_TYPE_STRING, "P010_10LE", "width", G_TYPE_INT,
+				   (int)values[0], "height", G_TYPE_INT, (int)values[1], "framerate",
+				   GST_TYPE_FRACTION, (int)values[2], (int)values[3], NULL);
+}
+
+static bool visible(struct hdr_source *state)
+{
+	g_mutex_lock(&state->mutex);
+	const bool active = state->visible && !state->closing;
+	g_mutex_unlock(&state->mutex);
+	return active;
+}
+
+static bool wait_for_visibility(struct hdr_source *state)
+{
+	g_mutex_lock(&state->mutex);
+	while (!state->visible && !state->closing)
+		g_cond_wait(&state->wake, &state->mutex);
+	const bool open = !state->closing;
+	g_mutex_unlock(&state->mutex);
+	return open;
+}
+
+static uint64_t frame_time(GstElement *pipeline, GstSample *sample, GstBuffer *buffer)
+{
+	const uint64_t now = os_gettime_ns();
+	const GstSegment *segment = gst_sample_get_segment(sample);
+	if (!segment || segment->format != GST_FORMAT_TIME || !GST_BUFFER_PTS_IS_VALID(buffer))
+		return now;
+
+	const GstClockTime running = gst_segment_to_running_time(segment, GST_FORMAT_TIME, GST_BUFFER_PTS(buffer));
+	const GstClockTime base = gst_element_get_base_time(pipeline);
+	if (!GST_CLOCK_TIME_IS_VALID(running) || !GST_CLOCK_TIME_IS_VALID(base) || running >= GST_CLOCK_TIME_NONE - base)
+		return now;
+
+	const uint64_t timestamp = base + running;
+	return timestamp <= now + GST_SECOND && (timestamp >= now || now - timestamp < SIGNAL_TIMEOUT) ? timestamp : now;
+}
+
+static bool output_frame(struct hdr_source *state, GstElement *pipeline, GstSample *sample, uint64_t *last_time)
+{
+	GstVideoInfo info;
+	GstBuffer *buffer = gst_sample_get_buffer(sample);
+	if (!buffer || !gst_video_info_from_caps(&info, gst_sample_get_caps(sample)) ||
+	    GST_VIDEO_INFO_FORMAT(&info) != GST_VIDEO_FORMAT_P010_10LE ||
+	    GST_VIDEO_INFO_WIDTH(&info) % 2 || GST_VIDEO_INFO_HEIGHT(&info) % 2)
+		return false;
+
+	struct obs_source_frame2 frame = {
+		.width = GST_VIDEO_INFO_WIDTH(&info),
+		.height = GST_VIDEO_INFO_HEIGHT(&info),
+		.timestamp = frame_time(pipeline, sample, buffer),
+		.format = VIDEO_FORMAT_P010,
+		.range = VIDEO_RANGE_PARTIAL,
+		.trc = VIDEO_TRC_PQ,
+	};
+	if (!video_format_get_parameters_for_format(VIDEO_CS_2100_PQ, frame.range, frame.format, frame.color_matrix,
+						   frame.color_range_min, frame.color_range_max))
+		return false;
+
+	GstVideoFrame mapped;
+	if (!gst_video_frame_map(&mapped, &info, buffer, GST_MAP_READ))
+		return false;
+
+	bool valid = true;
+	for (unsigned int plane = 0; plane < 2; plane++) {
+		const int stride = GST_VIDEO_FRAME_PLANE_STRIDE(&mapped, plane);
+		frame.data[plane] = GST_VIDEO_FRAME_PLANE_DATA(&mapped, plane);
+		if (stride <= 0 || (uint64_t)stride < (uint64_t)frame.width * 2 || !frame.data[plane]) {
+			valid = false;
+			break;
+		}
+		frame.linesize[plane] = (uint32_t)stride;
+	}
+	if (valid) {
+		if (frame.timestamp <= *last_time)
+			frame.timestamp = *last_time + 1;
+		if (!*last_time)
+			blog(LOG_INFO, "[OpenCapture HDR10] Capturing %ux%u P010 PQ", frame.width, frame.height);
+		*last_time = frame.timestamp;
+		/* libobs copies the planes before returning. */
+		obs_source_output_video2(state->source, &frame);
+	}
+	gst_video_frame_unmap(&mapped);
+	return valid;
+}
+
+static void capture(struct hdr_source *state, const char *node, const char *mode)
+{
+	g_autoptr(GstCaps) caps = mode_caps(mode);
+	if (!caps)
+		return;
+
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GstElement) pipeline = gst_parse_launch(
+		"v4l2src name=input io-mode=mmap ! capsfilter name=mode"
+		" ! appsink name=frames sync=false async=false max-buffers=1 drop=true enable-last-sample=false",
+		&error);
+	if (!pipeline || error) {
+		blog(LOG_DEBUG, "[OpenCapture HDR10] Cannot create capture pipeline: %s",
+		     error ? error->message : "unknown error");
+		return;
+	}
+
+	g_autoptr(GstElement) input = gst_bin_get_by_name(GST_BIN(pipeline), "input");
+	g_autoptr(GstElement) filter = gst_bin_get_by_name(GST_BIN(pipeline), "mode");
+	g_autoptr(GstElement) sink = gst_bin_get_by_name(GST_BIN(pipeline), "frames");
+	g_autoptr(GstBus) bus = gst_element_get_bus(pipeline);
+	g_autoptr(GstClock) clock = gst_system_clock_obtain();
+	g_autofree char *device = g_build_filename("/dev", node, NULL);
+	g_object_set(input, "device", device, NULL);
+	g_object_set(filter, "caps", caps, NULL);
+	gst_pipeline_use_clock(GST_PIPELINE(pipeline), clock);
+
+	if (gst_element_set_state(pipeline, GST_STATE_PLAYING) != GST_STATE_CHANGE_FAILURE) {
+		uint64_t last_time = 0;
+		uint64_t last_frame = os_gettime_ns();
+		uint64_t next_check = last_frame;
+		while (visible(state)) {
+			g_autoptr(GstSample) sample = gst_app_sink_try_pull_sample(GST_APP_SINK(sink), PULL_TIMEOUT);
+			const uint64_t now = os_gettime_ns();
+			if (now >= next_check) {
+				g_autofree char *current = active_mode(node);
+				if (g_strcmp0(current, mode) != 0)
+					break;
+				next_check = now + 250 * GST_MSECOND;
+			}
+			g_autoptr(GstMessage) message = gst_bus_pop_filtered(bus, GST_MESSAGE_ERROR | GST_MESSAGE_EOS);
+			if (message || now - last_frame >= SIGNAL_TIMEOUT)
+				break;
+			if (sample && output_frame(state, pipeline, sample, &last_time))
+				last_frame = now;
+		}
+		if (last_time)
+			obs_source_output_video2(state->source, NULL);
+	}
+	gst_element_set_state(pipeline, GST_STATE_NULL);
+}
+
+static gpointer worker(gpointer data)
+{
+	struct hdr_source *state = data;
+	while (wait_for_visibility(state)) {
+		g_autofree char *mode = NULL;
+		g_autofree char *node = find_bridge(&mode);
+		if (node && visible(state))
+			capture(state, node, mode);
+
+		g_mutex_lock(&state->mutex);
+		if (state->visible && !state->closing)
+			g_cond_wait_until(&state->wake, &state->mutex, g_get_monotonic_time() + G_USEC_PER_SEC);
+		g_mutex_unlock(&state->mutex);
+	}
+	return NULL;
+}
+
+static const char *source_name(void *unused)
+{
+	UNUSED_PARAMETER(unused);
+	return "OpenCapture HDR10";
+}
+
+static void *source_create(obs_data_t *settings, obs_source_t *source)
+{
+	UNUSED_PARAMETER(settings);
+	struct hdr_source *state = g_new0(struct hdr_source, 1);
+	state->source = source;
+	g_mutex_init(&state->mutex);
+	g_cond_init(&state->wake);
+	obs_source_set_async_unbuffered(source, true);
+	state->worker = g_thread_new("opencapture-hdr", worker, state);
+	return state;
+}
+
+static void source_destroy(void *data)
+{
+	struct hdr_source *state = data;
+	g_mutex_lock(&state->mutex);
+	state->closing = true;
+	g_cond_signal(&state->wake);
+	g_mutex_unlock(&state->mutex);
+	g_thread_join(state->worker);
+	g_cond_clear(&state->wake);
+	g_mutex_clear(&state->mutex);
+	g_free(state);
+}
+
+static void set_visible(struct hdr_source *state, bool shown)
+{
+	g_mutex_lock(&state->mutex);
+	state->visible = shown;
+	g_cond_signal(&state->wake);
+	g_mutex_unlock(&state->mutex);
+}
+
+static void source_show(void *data)
+{
+	set_visible(data, true);
+}
+
+static void source_hide(void *data)
+{
+	set_visible(data, false);
+}
+
+bool obs_module_load(void)
+{
+	g_autoptr(GError) error = NULL;
+	if (!gst_init_check(NULL, NULL, &error)) {
+		blog(LOG_ERROR, "[OpenCapture HDR10] GStreamer initialization failed: %s",
+		     error ? error->message : "unknown error");
+		return false;
+	}
+
+	static struct obs_source_info hdr = {
+		.id = "opencapture_hdr10",
+		.type = OBS_SOURCE_TYPE_INPUT,
+		.output_flags = OBS_SOURCE_ASYNC_VIDEO | OBS_SOURCE_CAP_DONT_SHOW_PROPERTIES,
+		.get_name = source_name,
+		.create = source_create,
+		.destroy = source_destroy,
+		.show = source_show,
+		.hide = source_hide,
+	};
+	obs_register_source(&hdr);
+	return true;
+}
+
+const char *obs_module_description(void)
+{
+	return "Native P010 HDR10 from the OpenCapture bridge";
+}

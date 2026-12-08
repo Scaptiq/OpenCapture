@@ -1,7 +1,7 @@
 # Build from a full OpenCapture checkout.
 pkgname=opencapture
 pkgver=0.1.0
-pkgrel=43
+pkgrel=44
 pkgdesc='Desktop HDMI capture and independent OBS bridge for the Elgato 4K X'
 arch=('x86_64')
 url='https://github.com/Scaptiq/OpenCapture'
@@ -9,11 +9,12 @@ license=('GPL-3.0-or-later' 'GPL-2.0-or-later')
 depends=('gtk4>=4.20' 'python' 'python-gobject' 'libusb' 'gst-plugin-gtk4' 'gst-plugins-base'
          'gst-plugins-good' 'gst-plugins-bad' 'gst-plugins-ugly' 'gst-libav' 'gst-plugin-va' 'ffmpeg'
          'dkms' 'libpulse' 'polkit')
-makedepends=('cargo')
+makedepends=('cargo' 'gst-plugins-base-libs' 'obs-studio>=33' 'simde')
 optdepends=('linux-cachyos-headers: DKMS headers for the standard CachyOS kernel'
             'linux-headers: DKMS headers for the standard Arch Linux kernel'
             'pipewire-pulse: HDMI audio on a PipeWire desktop'
             'pulseaudio: HDMI audio on a PulseAudio desktop'
+            'obs-studio>=33: use the bundled OpenCapture HDR10 source in OBS'
             'nvidia-utils: NVIDIA NVENC for H.264 and HEVC recording'
             'mesa: AMD VA-API driver for H.264 and HEVC recording')
 install=opencapture.install
@@ -35,8 +36,15 @@ prepare() {
 }
 
 build() {
+    local project="$startdir/../.."
     cargo build --locked --release --no-default-features \
-        --manifest-path "$startdir/../../Cargo.toml" --target-dir "$srcdir/target"
+        --manifest-path "$project/Cargo.toml" --target-dir "$srcdir/target"
+
+    local obs_cflags obs_libs
+    obs_cflags=$(pkg-config --cflags libobs gstreamer-app-1.0 gstreamer-video-1.0)
+    obs_libs=$(pkg-config --libs libobs gstreamer-app-1.0 gstreamer-video-1.0)
+    cc $CPPFLAGS $CFLAGS $obs_cflags -fPIC -shared -Wl,--no-undefined \
+        -o "$srcdir/opencapture-hdr.so" "$project/obs/opencapture-hdr.c" $LDFLAGS $obs_libs
 }
 
 package() {
@@ -59,6 +67,9 @@ package() {
     install -Dm644 "$startdir/opencapture-loopback.conf" "$pkgdir/usr/lib/modprobe.d/opencapture-loopback.conf"
     install -Dm644 "$startdir/70-opencapture.rules" "$pkgdir/usr/lib/udev/rules.d/70-opencapture.rules"
     install -Dm644 "$project/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    install -Dm755 "$srcdir/opencapture-hdr.so" \
+        "$pkgdir/usr/lib/obs-modules/plugins/opencapture-hdr.so"
+    install -d "$pkgdir/usr/share/obs/obs-modules/plugins/opencapture-hdr"
 
     cd "v4l2loopback-$_loopbackver"
     local dkms_source="$pkgdir/usr/src/v4l2loopback-$_dkmsver"

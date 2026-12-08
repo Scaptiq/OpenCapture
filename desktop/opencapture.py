@@ -31,6 +31,7 @@ ELGATO_4K_X_PRODUCTS = {0x009B, 0x009C, 0x009D}
 LEGACY_4K_X_AUDIO_PREFIX = "alsa_input.usb-Elgato_Elgato_4K_X"
 BRIDGE_LABEL = "OpenCapture Preview"
 OBS_LABEL = "Elgato 4K X (Bridge)"
+OBS_HDR_PLUGIN = Path("/usr/lib/obs-modules/plugins/opencapture-hdr.so")
 HDR_CONVERSION_LABEL = "OpenCapture HDR Conversion"
 BRIDGE_SERVICE = "elgato4k-capture.service"
 HDR_OBS_SERVICE = "opencapture-hdr-obs.service"
@@ -247,6 +248,7 @@ def obs_diagnostics(kernel, systemd_output, module_path):
     info = [
         f"Capture bridge: {service_status(BRIDGE_SERVICE)}",
         f"Capture bridge at boot: {boot}",
+        f"OBS HDR10 plugin file: {'Installed' if OBS_HDR_PLUGIN.is_file() else 'Unavailable'}",
         f"HDR to SDR service: {service_status(HDR_OBS_SERVICE)}",
     ]
     if services.get(HDR_OBS_SERVICE, {}).get("ActiveState") == "active":

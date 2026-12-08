@@ -32,7 +32,7 @@ jobs:
               useradd --create-home builder
               install -d -o builder -g builder /build /packages
               runuser -u builder -- tar -xf - -C /build
-              pacman -Syu --noconfirm --needed rust libusb
+              pacman -Syu --noconfirm --needed rust libusb gst-plugins-base-libs obs-studio simde
               # Runtime dependencies are resolved by the package manager at installation.
               runuser -u builder -- env PKGDEST=/packages bash -euo pipefail -c "
                 cd /build/packaging/arch
