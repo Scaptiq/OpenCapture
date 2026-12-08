@@ -44,6 +44,17 @@ def bridge_device():
     return None
 
 
+def usb_card():
+    for node in Path("/sys/bus/usb/devices").glob("*"):
+        try:
+            if ((node / "idVendor").read_text().strip() == "0fd9"
+                and (node / "idProduct").read_text().strip() in {"009b", "009c", "009d"}):
+                return node
+        except OSError:
+            continue
+    return None
+
+
 def hdmi_audio():
     monitor = Gst.DeviceMonitor.new()
     monitor.add_filter("Audio/Source", None)
@@ -77,6 +88,9 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.last_video = self.last_audio = 0.0
         self.mode = ""
         self.retry_after = 0.0
+        self.bridge_state = {}
+        self.bridge_check_after = 0.0
+        self.bridge_check_pending = False
         videos = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_VIDEOS)
         self.folder = Path(videos) if videos and Path(videos).is_dir() else Path.home()
 
@@ -101,7 +115,8 @@ class CaptureWindow(Gtk.ApplicationWindow):
 
         self.picture = Gtk.Picture(hexpand=True, vexpand=True, can_shrink=True)
         self.picture.set_content_fit(Gtk.ContentFit.CONTAIN)
-        self.hint = Gtk.Label(label="Waiting for video from the 4K X")
+        self.hint = Gtk.Label(label="Checking the capture bridge…", wrap=True, justify=Gtk.Justification.CENTER)
+        self.hint.set_max_width_chars(46)
         preview = Gtk.Overlay(child=self.picture)
         preview.add_css_class("preview")
         preview.add_overlay(self.hint)
@@ -165,21 +180,61 @@ class CaptureWindow(Gtk.ApplicationWindow):
             getattr(area, f"set_margin_{side}")(18)
         dialog.set_child(area)
         info = [
-            f"Video device: {self.device or 'Waiting for the 4K X bridge'}",
+            f"Bridge service: {self.bridge_state.get('ActiveState', 'Unknown')}",
+            f"Service result: {self.bridge_state.get('Result', 'Unknown')}",
+            f"Preview device: {bridge_device() or 'Unavailable'}",
             f"Video mode: {self.mode or 'Waiting for frames'}",
             f"HDMI audio: {self.audio or 'Unavailable'}",
             f"Recording folder: {self.folder}",
         ]
-        for node in Path("/sys/bus/usb/devices").glob("*"):
+        node = usb_card()
+        if node:
             try:
-                if ((node / "idVendor").read_text().strip() == "0fd9"
-                    and (node / "idProduct").read_text().strip() in {"009b", "009c", "009d"}):
-                    info.append(f"USB link: {(node / 'speed').read_text().strip()} Mbps")
-                    break
+                info.append(f"USB link: {(node / 'speed').read_text().strip()} Mbps")
             except OSError:
-                continue
+                info.append("USB link: Speed unavailable")
+        else:
+            info.append("USB card: Not detected")
         area.set_text("\n".join(info))
         dialog.present()
+
+    def refresh_bridge_state(self, now):
+        if self.bridge_check_pending or now < self.bridge_check_after:
+            return
+        self.bridge_check_after = now + 4
+        try:
+            process = Gio.Subprocess.new(
+                ["/usr/bin/systemctl", "show", "elgato4k-capture.service",
+                 "--property=LoadState,ActiveState,Result"],
+                Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE,
+            )
+        except GLib.Error:
+            return
+        self.bridge_check_pending = True
+
+        def finished(child, outcome):
+            self.bridge_check_pending = False
+            try:
+                _success, stdout, _stderr = child.communicate_utf8_finish(outcome)
+                self.bridge_state = dict(line.split("=", 1) for line in (stdout or "").splitlines() if "=" in line)
+            except GLib.Error:
+                self.bridge_state = {}
+
+        process.communicate_utf8_async(None, None, finished)
+
+    def waiting_for_video(self, device):
+        if self.control_pending:
+            return "Updating capture settings", "Wait for the bridge to reconnect."
+        if self.bridge_state.get("LoadState") == "not-found":
+            return "Bridge service missing", "Install the OpenCapture system package."
+        state = self.bridge_state.get("ActiveState")
+        if state in {"failed", "inactive"} or self.bridge_state.get("Result") not in {None, "success"}:
+            return "Bridge service stopped", "Open Device settings to restart the bridge."
+        if not device:
+            return "Preview device unavailable", "Check the kernel headers and restart Linux after installing the package."
+        if not usb_card():
+            return "4K X not detected", "Connect the capture card to a SuperSpeed USB port."
+        return "Waiting for video", "Check that the HDMI source is on and connected to the capture card."
 
     def show_device_settings(self, _button):
         dialog = Gtk.Window(title="Device settings", modal=True, transient_for=self)
@@ -321,6 +376,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
     def tick(self):
         device = bridge_device()
         now = time.monotonic()
+        self.refresh_bridge_state(now)
         fps = (self.frame_count - self.last_count) / (now - self.last_sample)
         self.last_sample, self.last_count = now, self.frame_count
         if fps > 0:
@@ -345,7 +401,9 @@ class CaptureWindow(Gtk.ApplicationWindow):
                 self.mode = f"{mode.get_value('width')} × {mode.get_value('height')}"
             self.status.set_label(f"{self.mode}   ·   {fps:.0f} fps received")
         else:
-            self.status.set_label("Waiting for HDMI video" if device else "Waiting for the 4K X bridge")
+            status, hint = self.waiting_for_video(device)
+            self.status.set_label(status)
+            self.hint.set_label(hint)
         self.record.set_sensitive(
             not self.stop_pending and not self.control_pending and (receiving or self.recording is not None)
         )
