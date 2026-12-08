@@ -198,7 +198,7 @@ def usb_card():
     return None
 
 
-def hdmi_audio():
+def hdmi_audio(expected_device=None):
     # Resolve the address in the same audio server namespace used by pulsesrc.
     provider = Gst.DeviceProviderFactory.get_by_name("pulsedeviceprovider")
     if not provider:
@@ -224,7 +224,7 @@ def hdmi_audio():
             continue
         source = device.create_element(None)
         name = source.get_property("device") if source else None
-        if not name or name.endswith(".monitor"):
+        if not name or name.endswith(".monitor") or (expected_device and name != expected_device):
             continue
         if vendor is not None and product is not None:
             return name
@@ -280,6 +280,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         super().__init__(application=app, title="OpenCapture")
         self.set_default_size(1120, 760)
         self.preview = self.recording = self.record_input = self.record_audio = None
+        self.record_audio_device = None
         self.record_origin = 0
         self.device = self.audio = self.destination = None
         self.stop_pending = self.close_pending = False
@@ -916,12 +917,13 @@ class CaptureWindow(Gtk.ApplicationWindow):
         if not self.preview or self.audio_check_pending or now < self.audio_check_after:
             return
         preview = self.preview
+        recording_device = self.record_audio_device
         self.audio_check_pending = True
-        self.audio_check_after = now + 3
+        self.audio_check_after = now + (1 if recording_device else 3)
 
         def find_device():
             try:
-                device = hdmi_audio()
+                device = hdmi_audio(recording_device) if recording_device else hdmi_audio()
             except (GLib.Error, RuntimeError) as err:
                 GLib.idle_add(complete, None, str(err))
             else:
@@ -930,6 +932,8 @@ class CaptureWindow(Gtk.ApplicationWindow):
         def complete(device, error):
             self.audio_check_pending = False
             if self.closed or self.preview != preview:
+                return GLib.SOURCE_REMOVE
+            if self.record_audio_device and device and device != self.record_audio_device:
                 return GLib.SOURCE_REMOVE
             if error:
                 self.audio_error = error
@@ -955,17 +959,14 @@ class CaptureWindow(Gtk.ApplicationWindow):
         if not capture.sync_state_with_parent():
             self.stop_audio_capture()
             raise RuntimeError("The HDMI audio pipeline could not start.")
-        self.audio_error = None
 
     def stop_audio_capture(self, error=None):
         capture, self.audio_capture = self.audio_capture, None
-        audio, self.record_audio = self.record_audio, None
         self.audio = None
         self.last_audio = 0.0
         self.audio_error = error
-        if audio:
-            audio.emit("end-of-stream")
-            self.note.set_label("HDMI audio disconnected. This recording continues with video.")
+        if capture and self.record_audio:
+            self.note.set_label("HDMI audio interrupted. Waiting for the source to reconnect.")
         if capture:
             capture.set_state(Gst.State.NULL)
             self.preview.remove(capture)
@@ -1071,6 +1072,10 @@ class CaptureWindow(Gtk.ApplicationWindow):
             self.hint.set_label(hint)
         self.refresh_audio(now)
         live_audio = bool(self.audio_capture and now - self.last_audio <= 1.5)
+        if live_audio and self.audio_error:
+            self.audio_error = None
+            if self.record_audio:
+                self.note.set_label("HDMI audio reconnected. Recording continues.")
         audio_status = "Reconnecting HDMI audio" if self.audio_error else "Waiting for audio"
         self.audio_status.set_label("Audio available" if live_audio else audio_status)
         self.listen.set_sensitive(live_audio)
@@ -1158,6 +1163,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.record_origin = origin
         self.record_input = source
         self.record_audio = audio
+        self.record_audio_device = self.audio if audio else None
         self.record_relay = relay_keyframe_time
         self.record_backend = backend
         self.record_hardware = hardware_state
@@ -1222,7 +1228,8 @@ class CaptureWindow(Gtk.ApplicationWindow):
             f" ! {video_encoder}{video_caps} ! queue name=record_video ! mux.video_0"
             f" {muxer} name=mux ! filesink name=file"
             + (" appsrc name=audio is-live=true format=time max-buffers=32"
-               " max-bytes=0 leaky-type=downstream ! audiorate skip-to-first=true tolerance=1000000"
+               # The live mixer fills missing input with silence and finalizes when audio appsrc ends.
+               " max-bytes=0 leaky-type=downstream ! audiomixer latency=200000000"
                f" ! audioconvert ! {audio_encoder} ! queue ! mux.audio_0"
                if audio_caps else "")
         )
@@ -1322,6 +1329,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
             self.record.set_label("Saving…")
             audio = self.record_audio
             self.record_input = self.record_audio = None
+            self.record_audio_device = None
             if self.record_relay:
                 self.recording.send_event(Gst.Event.new_eos())
             else:
@@ -1337,6 +1345,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
 
     def finish_recording(self, error=None):
         self.record_input = self.record_audio = None
+        self.record_audio_device = None
         self.last_recording_video_counts = self.recording_video_counts()
         pipeline = self.recording
         self.dispose_pipeline(pipeline)

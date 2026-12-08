@@ -51,8 +51,10 @@ loopback driver.
 
 HDMI audio uses the desktop session's existing PulseAudio or PipeWire
 PulseAudio service. OpenCapture identifies the 4K X by its USB IDs when the
-audio server provides them. For setup or device changes that need administrator
-access, the desktop presents an authentication dialog.
+audio server provides them. If HDMI audio drops out during a recording with
+sound, OpenCapture writes silence until the same source returns. For setup or
+device changes that need administrator access, the desktop presents an
+authentication dialog.
 
 ## Use with OBS
 
