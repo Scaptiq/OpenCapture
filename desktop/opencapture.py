@@ -24,6 +24,9 @@ from workspace import CSS, build_workspace
 
 Gst.init(None)
 
+ELGATO_VENDOR_ID = 0x0FD9
+ELGATO_4K_X_PRODUCTS = {0x009B, 0x009C, 0x009D}
+LEGACY_4K_X_AUDIO_PREFIX = "alsa_input.usb-Elgato_Elgato_4K_X"
 BRIDGE_LABEL = "OpenCapture Preview"
 BRIDGE_UNIT = "/usr/lib/systemd/system/elgato4k-capture.service"
 BRIDGE_MODE = Path("/etc/opencapture/bridge-mode.conf")
@@ -187,10 +190,10 @@ def preview_can_read(device):
 def usb_card():
     for node in Path("/sys/bus/usb/devices").glob("*"):
         try:
-            if ((node / "idVendor").read_text().strip() == "0fd9"
-                and (node / "idProduct").read_text().strip() in {"009b", "009c", "009d"}):
+            vendor = int((node / "idVendor").read_text(), 16)
+            if vendor == ELGATO_VENDOR_ID and int((node / "idProduct").read_text(), 16) in ELGATO_4K_X_PRODUCTS:
                 return node
-        except OSError:
+        except (OSError, ValueError):
             continue
     return None
 
@@ -200,14 +203,34 @@ def hdmi_audio():
     provider = Gst.DeviceProviderFactory.get_by_name("pulsedeviceprovider")
     if not provider:
         return None
+    fallback = None
     for device in provider.get_devices():
         if not device.has_classes("Audio/Source"):
             continue
+        props = device.get_properties()
+        vendor = product = None
+        if props is not None:
+            if props.get_string("device.class") == "monitor":
+                continue
+            vendor_id = props.get_string("device.vendor.id")
+            product_id = props.get_string("device.product.id")
+            try:
+                # PulseAudio supplies bare hexadecimal IDs and PipeWire prefixes them with 0x.
+                vendor = int(vendor_id, 16) if vendor_id else None
+                product = int(product_id, 16) if product_id else None
+            except ValueError:
+                continue
+        if vendor not in (None, ELGATO_VENDOR_ID) or (product is not None and product not in ELGATO_4K_X_PRODUCTS):
+            continue
         source = device.create_element(None)
         name = source.get_property("device") if source else None
-        if name and name.startswith("alsa_input.usb-Elgato_Elgato_4K_X") and not name.endswith(".monitor"):
+        if not name or name.endswith(".monitor"):
+            continue
+        if vendor is not None and product is not None:
             return name
-    return None
+        if fallback is None and name.startswith(LEGACY_4K_X_AUDIO_PREFIX):
+            fallback = name
+    return fallback
 
 
 def hdr_relay_pipeline(muxer):
