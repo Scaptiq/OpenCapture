@@ -555,6 +555,38 @@ pub(crate) mod platform {
         STOP_REQUESTED.load(Ordering::Relaxed)
     }
 
+    pub(super) fn check_sdr_format(
+        path: &str,
+        format: CaptureFormat,
+        requested: &[u8],
+        actual: &[u8],
+    ) -> io::Result<()> {
+        let value = |buffer: &[u8], field: usize| {
+            let start = V4L2_PIX_OFFSET + field;
+            u32::from_ne_bytes(buffer[start..start + 4].try_into().unwrap())
+        };
+        let width = value(requested, 0);
+        let height = value(requested, 4);
+        let actual_width = value(actual, 0);
+        let actual_height = value(actual, 4);
+        let actual_fourcc = value(actual, 8).to_le_bytes();
+        let raw_layout_mismatch = format != CaptureFormat::Mjpg
+            && (value(actual, 16) != value(requested, 16)
+                || value(actual, 20) < value(requested, 20));
+        if (actual_width, actual_height, value(actual, 8)) != (width, height, format.fourcc())
+            || raw_layout_mismatch
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "{path} returned {actual_width}x{actual_height} {} with a {}-byte row and {}-byte buffer for {width}x{height} {format}. Close OBS or any other app using that video device to release the previous format.",
+                    String::from_utf8_lossy(&actual_fourcc), value(actual, 16), value(actual, 20),
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     fn check_hdr_format(path: &str, requested: &[u8], actual: &[u8]) -> io::Result<()> {
         let offset = V4L2_PIX_OFFSET;
         if actual[offset..offset + 12] != requested[offset..offset + 12]
@@ -598,19 +630,33 @@ pub(crate) mod platform {
         nonblocking: bool,
     ) -> io::Result<std::fs::File> {
         let flags = if nonblocking { libc::O_NONBLOCK } else { 0 };
+        let output_error = |error: io::Error| {
+            let hint = if error.raw_os_error() == Some(libc::EBUSY) {
+                " Close OBS or any other app using that video device to release the previous format."
+            } else {
+                ""
+            };
+            io::Error::new(
+                error.kind(),
+                format!("Could not prepare {path} for {width}x{height} {format}: {error}.{hint}"),
+            )
+        };
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .custom_flags(flags)
-            .open(path)?;
-        let mut fmt_buf = build_v4l2_output_format(width, height, format, sizeimage);
-        let requested_hdr = (format == CaptureFormat::P010).then(|| fmt_buf.clone());
+            .open(path)
+            .map_err(output_error)?;
+        let requested = build_v4l2_output_format(width, height, format, sizeimage);
+        let mut fmt_buf = requested.clone();
         let rc = unsafe { ioctl(file.as_raw_fd(), VIDIOC_S_FMT, fmt_buf.as_mut_ptr()) };
         if rc < 0 {
-            return Err(io::Error::last_os_error());
+            return Err(output_error(io::Error::last_os_error()));
         }
-        if let Some(requested) = requested_hdr {
+        if format == CaptureFormat::P010 {
             check_hdr_format(path, &requested, &fmt_buf)?;
+        } else {
+            check_sdr_format(path, format, &requested, &fmt_buf)?;
         }
 
         // Best-effort VIDIOC_S_PARM for output framerate
@@ -1472,6 +1518,26 @@ pub(crate) fn run_capture_with_preview(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sdr_output_rejects_an_old_geometry_or_incompatible_raw_layout() {
+        let format = CaptureFormat::Yu12;
+        let requested = build_v4l2_output_format(1280, 720, format, 1_382_400);
+        assert!(platform::check_sdr_format("video10", format, &requested, &requested).is_ok());
+        let old = build_v4l2_output_format(640, 360, format, 345_600);
+        let error = platform::check_sdr_format("video10", format, &requested, &old).unwrap_err();
+        assert!(error.to_string().contains("640x360 YU12"));
+        let old_codec = build_v4l2_output_format(1280, 720, CaptureFormat::Nv12, 1_382_400);
+        assert!(platform::check_sdr_format("video10", format, &requested, &old_codec).is_err());
+        let mut padded = requested.clone();
+        padded[V4L2_PIX_OFFSET + 16..V4L2_PIX_OFFSET + 20].copy_from_slice(&1344u32.to_ne_bytes());
+        assert!(platform::check_sdr_format("video10", format, &requested, &padded).is_err());
+        let mut capacity = requested.clone();
+        capacity[V4L2_PIX_OFFSET + 20..V4L2_PIX_OFFSET + 24]
+            .copy_from_slice(&1_384_448u32.to_ne_bytes());
+        assert!(platform::check_sdr_format("video10", format, &requested, &capacity).is_ok());
+    }
 
     #[test]
     fn detected_vm_uses_video_endpoint_recovery() {
