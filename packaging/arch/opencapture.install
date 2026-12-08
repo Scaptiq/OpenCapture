@@ -1,10 +1,92 @@
+legacy_unit_matches() {
+    cmp -s "$1" - <<'EOF'
+[Unit]
+Description=Elgato 4K X High-Bandwidth USB Capture Bridge
+After=systemd-modules-load.service systemd-udevd.service
+
+[Service]
+Type=simple
+ExecStartPre=-/usr/bin/env modprobe v4l2loopback
+ExecStart=/usr/local/bin/elgato4k-linux --daemon --config /etc/elgato4k/capture.conf
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+legacy_module_matches() {
+    cmp -s "$1" - <<'EOF'
+options uvcvideo nodrop=0
+options v4l2loopback video_nr=10 card_label="Elgato 4K X (Bridge)" exclusive_caps=1
+EOF
+}
+
+migrate_legacy_bridge() {
+    local old_unit=/etc/systemd/system/elgato4k-capture.service
+    local old_module=/etc/modprobe.d/elgato4k.conf
+    local service=elgato4k-capture.service
+    local backup
+    local -a files=()
+
+    if [[ -e $old_unit || -L $old_unit ]]; then
+        if [[ -L $old_unit ]] || ! legacy_unit_matches "$old_unit"; then
+            printf 'OpenCapture kept an existing custom bridge service at %s.\n' "$old_unit" >&2
+            return 0
+        fi
+        files+=("$old_unit")
+    fi
+    if [[ -e $old_module || -L $old_module ]]; then
+        if [[ -L $old_module ]] || ! legacy_module_matches "$old_module"; then
+            printf 'OpenCapture kept an existing custom loopback configuration at %s.\n' "$old_module" >&2
+            return 0
+        fi
+        files+=("$old_module")
+    fi
+    if (( ${#files[@]} == 0 )); then
+        return 0
+    fi
+
+    backup=$(mktemp -d /etc/opencapture-legacy.XXXXXXXX) || return 1
+    if [[ -f $old_unit ]]; then
+        # Moving the stock file also saves a recoverable copy.
+        mv -- "$old_unit" "$backup/elgato4k-capture.service.disabled" || return 1
+    fi
+    if [[ -f $old_module ]] && ! mv -- "$old_module" "$backup/elgato4k.conf.disabled"; then
+        if [[ -f $backup/elgato4k-capture.service.disabled ]]; then
+            mv -- "$backup/elgato4k-capture.service.disabled" "$old_unit"
+        fi
+        return 1
+    fi
+    if { [[ -d /run/systemd/system ]] && ! systemctl daemon-reload; } || ! systemctl reenable "$service"; then
+        if [[ -f $backup/elgato4k-capture.service.disabled ]]; then
+            mv -- "$backup/elgato4k-capture.service.disabled" "$old_unit"
+        fi
+        if [[ -f $backup/elgato4k.conf.disabled ]]; then
+            mv -- "$backup/elgato4k.conf.disabled" "$old_module"
+        fi
+        if [[ -d /run/systemd/system ]]; then
+            systemctl daemon-reload || true
+        fi
+        systemctl reenable "$service" || true
+        return 1
+    fi
+    printf 'OpenCapture migrated the legacy bridge. Backups: %s. Reboot to load both video outputs.\n' "$backup"
+}
+
 post_install() {
+    migrate_legacy_bridge || return 1
     if [ -d /run/systemd/system ]; then
         systemctl daemon-reload
         systemctl enable --now elgato4k-capture.service
     else
         systemctl enable elgato4k-capture.service
     fi
+}
+
+post_upgrade() {
+    migrate_legacy_bridge
 }
 
 pre_remove() {

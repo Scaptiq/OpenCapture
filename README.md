@@ -13,8 +13,9 @@ install the matching kernel headers using a graphical package manager. In
 Octopi, choose **File → Install local package** and select
 `opencapture-*.pkg.tar.zst`. Confirm the transaction and launch OpenCapture
 from the application menu. If you already had the bridge running before the
-upgrade, reboot once to load the new preview device. Device settings use the
-desktop administrator prompt.
+upgrade, reboot once to load the new preview device. The package backs up the
+stock files from the legacy CLI installer and preserves the capture settings.
+Device settings use the desktop administrator prompt.
 
 Use **Device settings** to choose an automatic or fixed SDR capture preset
 for both OpenCapture and OBS. Applying a preset restarts the bridge. Choose
