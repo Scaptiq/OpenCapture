@@ -30,7 +30,11 @@ ELGATO_VENDOR_ID = 0x0FD9
 ELGATO_4K_X_PRODUCTS = {0x009B, 0x009C, 0x009D}
 LEGACY_4K_X_AUDIO_PREFIX = "alsa_input.usb-Elgato_Elgato_4K_X"
 BRIDGE_LABEL = "OpenCapture Preview"
-BRIDGE_UNIT = "/usr/lib/systemd/system/elgato4k-capture.service"
+OBS_LABEL = "Elgato 4K X (Bridge)"
+HDR_CONVERSION_LABEL = "OpenCapture HDR Conversion"
+BRIDGE_SERVICE = "elgato4k-capture.service"
+HDR_OBS_SERVICE = "opencapture-hdr-obs.service"
+BRIDGE_UNIT = f"/usr/lib/systemd/system/{BRIDGE_SERVICE}"
 BRIDGE_MODE = Path("/etc/opencapture/bridge-mode.conf")
 LEGACY_CAPTURE_CONFIG = Path("/etc/elgato4k/capture.conf")
 SDR_PREVIEW_LABEL = "OpenCapture SDR Preview"
@@ -197,6 +201,79 @@ def preview_can_read(device):
     except OSError:
         # Older loopback modules may not expose this attribute.
         return True
+
+
+def sysfs_text(path):
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return ""
+
+
+def service_properties(text):
+    return dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+
+
+def obs_diagnostics(kernel, systemd_output, module_path):
+    services = {}
+    for block in systemd_output.split("\n\n"):
+        properties = service_properties(block)
+        if "Id" in properties:
+            services[properties["Id"]] = properties
+
+    def service_status(service):
+        status = services.get(service, {})
+        if status.get("LoadState") == "not-found":
+            return "Missing"
+        state = status.get("ActiveState") or "Unavailable"
+        if status.get("SubState"):
+            state += f" ({status['SubState']})"
+        if status.get("Result") not in {None, "", "success"}:
+            state += f" · {status['Result']}"
+        return state
+
+    loaded_module = Path("/sys/module/v4l2loopback")
+    has_headers = (Path("/lib/modules") / kernel / "build" / "Makefile").is_file()
+    loaded_version = sysfs_text(loaded_module / "version")
+    boot = services.get(BRIDGE_SERVICE, {}).get("UnitFileState") or "Unavailable"
+    info = [
+        f"Capture bridge: {service_status(BRIDGE_SERVICE)}",
+        f"Capture bridge at boot: {boot}",
+        f"HDR to SDR service: {service_status(HDR_OBS_SERVICE)}",
+    ]
+    if services.get(HDR_OBS_SERVICE, {}).get("ActiveState") == "active":
+        converted = "Reported by the service" if HDR_PREVIEW_READY.is_file() else "Waiting for HDR video"
+        info.append(f"Tone-mapped frame: {converted}")
+    info += [
+        "",
+        f"Running kernel: {kernel}",
+        f"Matching kernel headers: {'Found' if has_headers else 'Build files unavailable'}",
+        f"Installed loopback module: {module_path or 'Unavailable for this kernel'}",
+    ]
+    if loaded_module.is_dir():
+        info.append(f"Loaded loopback module: {loaded_version or 'Version unavailable'}")
+    else:
+        info.append("Loaded loopback module: Not loaded")
+    if not has_headers and not module_path and not loaded_version.endswith("-opencapture"):
+        info.append("Install matching kernel headers, reinstall OpenCapture, then restart Linux.")
+    elif loaded_version and not loaded_version.endswith("-opencapture"):
+        info.append("HDR10 uses the OpenCapture loopback module. Restart Linux after installing OpenCapture.")
+
+    info.append("")
+    for description, label in (
+        ("Packaged OBS source", OBS_LABEL), ("Desktop preview", BRIDGE_LABEL),
+        ("HDR conversion input", HDR_CONVERSION_LABEL), ("Tone-mapped desktop preview", SDR_PREVIEW_LABEL),
+    ):
+        device = loopback_device(label)
+        if not device:
+            info.append(f"{description}: {label} · Device unavailable")
+            continue
+        node = Path("/sys/class/video4linux") / Path(device).name
+        state = sysfs_text(node / "state") or "State unavailable"
+        video_format = sysfs_text(node / "format")
+        line = f"{description}: {label} · {device} · {state}"
+        info.append(f"{line} · {video_format}" if video_format else line)
+    return "\n".join(info)
 
 
 def usb_card():
@@ -551,7 +628,8 @@ class CaptureWindow(Gtk.ApplicationWindow):
             return label
 
         summary = add_page("capture", "Capture")
-        modes = add_page("usb", "Advertised USB modes")
+        obs = add_page("obs", "OBS and driver")
+        modes = add_page("usb", "USB modes")
         modes.add_css_class("monospace")
         buttons = Gtk.Box(spacing=8)
         refresh = Gtk.Button(label="Refresh", hexpand=True, halign=Gtk.Align.START)
@@ -567,24 +645,13 @@ class CaptureWindow(Gtk.ApplicationWindow):
 
         dialog.connect("close-request", closed)
 
-        def show_report(text):
-            modes.set_text(text)
-            refresh.set_sensitive(True)
-            copy.set_sensitive(True)
-
-        def read_report(_button):
-            refresh.set_sensitive(False)
-            copy.set_sensitive(False)
-            copy.set_label("Copy diagnostics")
-            summary.set_text(self.diagnostics_summary())
-            modes.set_text("Reading advertised USB modes…")
+        def read_output(command, complete):
             try:
                 child = Gio.Subprocess.new(
-                    ["/usr/bin/elgato4k-linux", "--capture-modes"],
-                    Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE,
+                    command, Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE,
                 )
             except GLib.Error as err:
-                show_report(f"USB mode report unavailable. {err.message}")
+                complete("", err.message)
                 return
 
             def read_finished(process, result):
@@ -592,18 +659,44 @@ class CaptureWindow(Gtk.ApplicationWindow):
                     return
                 try:
                     _ok, stdout, stderr = process.communicate_utf8_finish(result)
-                    if process.get_successful() and stdout:
-                        show_report(stdout.strip())
-                    else:
-                        detail = (stderr or "").strip()
-                        show_report(f"USB mode report unavailable. {detail}".rstrip())
                 except GLib.Error as err:
-                    show_report(f"USB mode report unavailable. {err.message}")
+                    complete("", err.message)
+                    return
+                output = (stdout or "").strip() if process.get_successful() else ""
+                complete(output, (stderr or "").strip())
 
             child.communicate_utf8_async(None, read_cancel, read_finished)
 
+        def read_report(_button):
+            refresh.set_sensitive(False)
+            copy.set_sensitive(False)
+            copy.set_label("Copy diagnostics")
+            summary.set_text(self.diagnostics_summary())
+            obs.set_text("Checking the OBS bridge and loopback driver…")
+            modes.set_text("Reading advertised USB modes…")
+            kernel = os.uname().release
+            reports = {}
+
+            def report(name, output, error):
+                reports[name] = output
+                if name == "usb":
+                    modes.set_text(output or f"USB mode report unavailable. {error}".rstrip())
+                elif "systemd" in reports and "module" in reports:
+                    obs.set_text(obs_diagnostics(kernel, reports["systemd"], reports["module"]))
+                if len(reports) == 3:
+                    refresh.set_sensitive(True)
+                    copy.set_sensitive(True)
+
+            for name, command in (
+                ("systemd", ["/usr/bin/systemctl", "show", BRIDGE_SERVICE, HDR_OBS_SERVICE,
+                              "--property=Id,LoadState,ActiveState,SubState,Result,UnitFileState"]),
+                ("module", ["/usr/bin/modinfo", "-k", kernel, "-F", "filename", "v4l2loopback"]),
+                ("usb", ["/usr/bin/elgato4k-linux", "--capture-modes"]),
+            ):
+                read_output(command, lambda output, error, name=name: report(name, output, error))
+
         def copy_diagnostics(button):
-            diagnostics = f"{summary.get_text()}\n\nAdvertised USB modes\n{modes.get_text()}"
+            diagnostics = f"{summary.get_text()}\n\nOBS and driver\n{obs.get_text()}\n\nUSB modes\n{modes.get_text()}"
             dialog.get_clipboard().set(diagnostics)
             button.set_label("Copied")
 
@@ -693,7 +786,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.bridge_check_after = now + 4
         try:
             process = Gio.Subprocess.new(
-                ["/usr/bin/systemctl", "show", "elgato4k-capture.service",
+                ["/usr/bin/systemctl", "show", BRIDGE_SERVICE,
                  "--property=LoadState,ActiveState,SubState,Result,StatusText,FragmentPath,DropInPaths"],
                 Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE,
             )
@@ -705,7 +798,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
             self.bridge_check_pending = False
             try:
                 _success, stdout, _stderr = child.communicate_utf8_finish(outcome)
-                self.bridge_state = dict(line.split("=", 1) for line in (stdout or "").splitlines() if "=" in line)
+                self.bridge_state = service_properties(stdout or "")
             except GLib.Error:
                 self.bridge_state = {}
             self.update_device_preset_label()

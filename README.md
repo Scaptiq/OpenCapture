@@ -72,12 +72,17 @@ using that input so the bridge can retry. High-rate SDR presets include
 matching OBS source format and recording frame rate.
 [Elgato's capture format matrix](https://help.elgato.com/hc/en-us/articles/23479175821069-Elgato-Game-Capture-4K-X-Supported-Resolutions-and-Frame-Rates)
 
-Open **Diagnostics** and select **Advertised USB modes** to see which formats,
+Open **Diagnostics** and select **USB modes** to see which formats,
 resolutions, and frame rates the card currently advertises. **Capture** shows
 the decoded input rate. During recording, OpenCapture also shows the rate
 of encoded frames sent to the file muxer. Diagnostics reports when the
 recording feed queue filled up and how many frames were dropped or repeated
 farther along the recording path.
+
+**OBS and driver** shows whether the bridge is enabled at boot, the status of
+the independent HDR tone mapper, the installed and loaded loopback module, and
+the current modes of the named V4L2 devices. **Copy diagnostics** includes all
+three views so you can share a setup or capture problem.
 
 ## Capture in HDR10
 
