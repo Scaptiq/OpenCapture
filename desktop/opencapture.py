@@ -24,6 +24,7 @@ from hdr import (
     configure_va_encoder, encoder_options, hardware_video_format, has_hdr_metadata, hdr_colorimetry, is_hdr10,
     recording_hardware_encoders,
 )
+from image_controls import ImageControlsWindow
 from recordings import show_recordings
 from snapshot import save_snapshot
 from workspace import CSS, PREVIEW_RATES, build_workspace
@@ -430,6 +431,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.device = self.audio = self.destination = None
         self.stop_pending = self.close_pending = False
         self.control_pending = False
+        self.image_controls_window = self.image_controls_readback = None
         self.frame_count = self.last_count = 0
         self.received_fps = 0.0
         self.last_sample = time.monotonic()
@@ -562,7 +564,6 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.capture_choice_keys = self.select_input_row(
             self.capture_input, self.capture_input_handler, choices, self.capture_input_key,
         )
-        self.device_settings.set_visible(self.using_bridge())
         self.capture_mode_control.set_visible(not self.using_bridge())
         target = (selected.key, selected.node) if selected else None
         if target != self.capture_mode_target:
@@ -630,9 +631,10 @@ class CaptureWindow(Gtk.ApplicationWindow):
         )
 
     def sync_input_sensitivity(self):
-        self.capture_input.set_sensitive(not self.recording and not self.control_pending)
-        self.capture_mode.set_sensitive(not self.recording and len(self.capture_mode_keys) > 1)
-        self.audio_input.set_sensitive(not self.recording)
+        editable = not self.recording and not self.control_pending
+        self.capture_input.set_sensitive(editable)
+        self.capture_mode.set_sensitive(editable and len(self.capture_mode_keys) > 1)
+        self.audio_input.set_sensitive(editable)
 
     def change_capture_input(self, dropdown, _property):
         index = dropdown.get_selected()
@@ -656,7 +658,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         index = dropdown.get_selected()
         if self.using_bridge() or index >= len(self.capture_mode_keys):
             return
-        if self.recording:
+        if self.recording or self.control_pending:
             self.sync_capture_modes()
             return
         key = self.capture_mode_keys[index]
@@ -690,7 +692,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         index = dropdown.get_selected()
         if self.using_bridge() or index >= len(self.audio_choice_keys):
             return
-        if self.recording:
+        if self.recording or self.control_pending:
             self.sync_audio_inputs()
             return
         name = self.audio_choice_keys[index]
@@ -900,6 +902,9 @@ class CaptureWindow(Gtk.ApplicationWindow):
             info.append(f"Requested capture mode: {requested.label if requested else 'Automatic'}")
             if self.capture_mode_probe_error:
                 info.append(f"Capture mode discovery: {self.capture_mode_probe_error}")
+            if self.image_controls_readback is not None:
+                values = ", ".join(f"{control.label} {control.value}" for control in self.image_controls_readback)
+                info.append(f"Image settings: {values or 'No adjustable controls reported'}")
         if self.record_backend:
             info.append(f"Recording encoder: {self.record_backend}")
         if self.recording_fps is not None:
@@ -1206,6 +1211,9 @@ class CaptureWindow(Gtk.ApplicationWindow):
 
     def show_device_settings(self, _button):
         if not self.using_bridge():
+            if self.image_controls_window is None:
+                self.image_controls_window = ImageControlsWindow(self)
+            self.image_controls_window.present()
             return
         dialog = Gtk.Window(title="Device settings", modal=True, transient_for=self, destroy_with_parent=True)
         dialog.set_default_size(460, -1)
@@ -1534,6 +1542,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
             self.preview = None
         self.device = None
         self.mode = ""
+        self.image_controls_readback = None
         self.hdr_input = False
         self.hdr_relay = False
         self.sync_preferences()

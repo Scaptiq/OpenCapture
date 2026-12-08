@@ -1,12 +1,17 @@
-"""Discover Linux capture inputs and the modes reported by GStreamer."""
+"""Discover Linux capture inputs, their modes, and writable image controls."""
 
 from collections import Counter
 from dataclasses import dataclass, replace
+import errno
+import fcntl
 from fractions import Fraction
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import re
+import stat
+from struct import Struct
 
 import gi
 
@@ -42,6 +47,34 @@ _COMPRESSED_MODES = {
     "AV1": ("video/x-av1", "AV1"),
 }
 _COMPRESSED_NAMES = {media: name for name, (media, _) in _COMPRESSED_MODES.items()}
+_V4L2_USER_CONTROL_BASE = 0x00980900
+_IMAGE_CONTROL_NAMES = {
+    _V4L2_USER_CONTROL_BASE + 0: "Brightness",
+    _V4L2_USER_CONTROL_BASE + 1: "Contrast",
+    _V4L2_USER_CONTROL_BASE + 2: "Saturation",
+    _V4L2_USER_CONTROL_BASE + 3: "Hue",
+    _V4L2_USER_CONTROL_BASE + 27: "Sharpness",
+    _V4L2_USER_CONTROL_BASE + 16: "Gamma",
+    _V4L2_USER_CONTROL_BASE + 28: "Backlight compensation",
+}
+# The following layouts are v4l2_queryctrl and v4l2_control in linux/videodev2.h.
+_V4L2_QUERY_CONTROL = Struct("=II32siiiiIII")
+_V4L2_CONTROL = Struct("=Ii")
+_V4L2_CONTROL_INTEGER = 1
+_V4L2_UNEDITABLE_FLAGS = (
+    0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0040  # disabled, grabbed, read-only, inactive, write-only
+    | 0x0100 | 0x0200 | 0x0400  # payload, execute-on-write, or buffer layout changes
+)
+
+
+def _v4l2_read_write_request(number, argument):
+    # Linux x86_64 _IOWR: direction, structure size, device type, and command number.
+    return (3 << 30) | (argument.size << 16) | (ord("V") << 8) | number
+
+
+_VIDIOC_QUERYCTRL = _v4l2_read_write_request(36, _V4L2_QUERY_CONTROL)
+_VIDIOC_G_CTRL = _v4l2_read_write_request(27, _V4L2_CONTROL)
+_VIDIOC_S_CTRL = _v4l2_read_write_request(28, _V4L2_CONTROL)
 
 
 @dataclass(frozen=True)
@@ -57,6 +90,111 @@ class AudioInput:
     name: str
     label: str
     usb_parent: str | None
+
+
+@dataclass(frozen=True)
+class ImageControl:
+    id: int
+    label: str
+    minimum: int
+    maximum: int
+    step: int
+    default: int
+    value: int
+
+
+class ImageControlError(RuntimeError):
+    """The live V4L2 device could not report or change an image control."""
+
+
+def duplicate_capture_fd(source: Gst.Element) -> int:
+    """Pin the live capture handle for an image-control operation. The caller closes it."""
+    descriptor = source.get_property("device-fd")
+    node = source.get_property("device")
+    if descriptor < 0 or not _VIDEO_NODE.fullmatch(node or ""):
+        raise ImageControlError("The video input is no longer open.")
+    owned = None
+    try:
+        owned = os.dup(descriptor)
+        opened = os.fstat(owned)
+        if not stat.S_ISCHR(opened.st_mode) or opened.st_rdev != os.stat(node).st_rdev:
+            raise ImageControlError("The capture device changed.")
+        return owned
+    except (OSError, ImageControlError) as problem:
+        if owned is not None:
+            os.close(owned)
+        raise ImageControlError(f"Could not use the open capture device. {problem}") from problem
+
+
+def _image_value(fd, control_id):
+    request = bytearray(_V4L2_CONTROL.pack(control_id, 0))
+    fcntl.ioctl(fd, _VIDIOC_G_CTRL, request)
+    return _V4L2_CONTROL.unpack(request)[1]
+
+
+def _valid_image_value(value, minimum, maximum, step):
+    return type(value) is int and minimum <= value <= maximum and (value - minimum) % step == 0
+
+
+def _image_control(fd, control_id):
+    request = bytearray(_V4L2_QUERY_CONTROL.size)
+    _V4L2_CONTROL.pack_into(request, 0, control_id, 0)
+    try:
+        fcntl.ioctl(fd, _VIDIOC_QUERYCTRL, request)
+    except OSError as problem:
+        if problem.errno in (errno.EINVAL, errno.ENOTTY):
+            return None
+        raise
+    reported, datatype, _name, minimum, maximum, step, default, flags, *_reserved = _V4L2_QUERY_CONTROL.unpack(request)
+    if (reported != control_id or datatype != _V4L2_CONTROL_INTEGER
+            or flags & _V4L2_UNEDITABLE_FLAGS or minimum >= maximum
+            or step <= 0 or not _valid_image_value(default, minimum, maximum, step)):
+        return None
+    try:
+        value = _image_value(fd, control_id)
+    except OSError as problem:
+        if problem.errno in (errno.EINVAL, errno.EBUSY, errno.EACCES):
+            return None
+        raise
+    if not _valid_image_value(value, minimum, maximum, step):
+        return None
+    return ImageControl(control_id, _IMAGE_CONTROL_NAMES[control_id], minimum, maximum, step, default, value)
+
+
+def image_controls(fd: int) -> tuple[ImageControl, ...]:
+    """Read the available image controls through an already open V4L2 capture handle."""
+    try:
+        return tuple(
+            control for control_id in _IMAGE_CONTROL_NAMES if (control := _image_control(fd, control_id)) is not None
+        )
+    except OSError as problem:
+        raise ImageControlError(f"Could not read the capture device controls. {problem.strerror}") from problem
+
+
+def set_image_control(fd: int, control_id: int, value: int | None = None) -> ImageControl:
+    """Write a valid value and read back the result. None restores the driver's default."""
+    label = _IMAGE_CONTROL_NAMES.get(control_id)
+    if label is None:
+        raise ImageControlError("The image control is not supported.")
+    try:
+        control = _image_control(fd, control_id)
+        if control is None:
+            raise ImageControlError(f"{label} is no longer adjustable.")
+        if value is None:
+            value = control.default
+        if not _valid_image_value(value, control.minimum, control.maximum, control.step):
+            raise ImageControlError(f"The capture device does not accept that {label.lower()} value.")
+        if value == control.value:
+            return control
+        request = bytearray(_V4L2_CONTROL.pack(control_id, value))
+        fcntl.ioctl(fd, _VIDIOC_S_CTRL, request)
+    except OSError as problem:
+        raise ImageControlError(f"Could not set {label.lower()}. {problem.strerror}") from problem
+    try:
+        current = _image_value(fd, control_id)
+    except OSError as problem:
+        raise ImageControlError(f"Could not read {label.lower()} after setting it. {problem.strerror}") from problem
+    return replace(control, value=current)
 
 
 @dataclass(frozen=True)

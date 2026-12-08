@@ -1,7 +1,7 @@
 # Build from a full OpenCapture checkout.
 pkgname=opencapture
 pkgver=0.1.0
-pkgrel=48
+pkgrel=49
 pkgdesc='Linux capture studio for V4L2 inputs with an independent Elgato 4K X OBS bridge'
 arch=('x86_64')
 url='https://github.com/Scaptiq/OpenCapture'
@@ -54,7 +54,7 @@ package() {
     ln -s opencapture-bridge "$pkgdir/usr/bin/elgato4k-linux"
     install -Dm755 "$project/desktop/opencapture" "$pkgdir/usr/bin/opencapture"
     local module
-    for module in opencapture.py workspace.py capture_devices.py recordings.py snapshot.py hdr.py hdr_obs.py vmnet_ingress.py; do
+    for module in opencapture.py workspace.py capture_devices.py image_controls.py recordings.py snapshot.py hdr.py hdr_obs.py vmnet_ingress.py; do
         install -Dm644 "$project/desktop/$module" "$pkgdir/usr/lib/opencapture/$module"
     done
     install -Dm755 "$project/desktop/opencapture-control" "$pkgdir/usr/lib/opencapture/opencapture-control"

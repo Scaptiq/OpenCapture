@@ -83,6 +83,11 @@ remembers the choice for that device when it reconnects to the same port.
 Choose **Automatic** again if the selected mode stops working or the device
 only reports ranges.
 
+Open **Device settings** while the input is open to adjust the standard image
+controls the device reports, such as brightness and contrast. **Load defaults**
+fills in the driver's default values. Use **Apply changes** to send the values
+to the device and see what it accepted. Adjustment is paused during recording.
+
 For these devices, use **Audio input** to choose the card's Linux audio source.
 **Automatic (same device)** uses an audio source only when it can match one
 unambiguous source on the same USB device. Choose the appropriate source
