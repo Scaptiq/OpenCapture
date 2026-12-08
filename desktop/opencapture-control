@@ -8,6 +8,7 @@ fi
 
 case "$#:${1-}:${2-}" in
     1:restart:) ;;
+    2:capture-mode:auto|2:capture-mode:1080p60|2:capture-mode:1440p60|2:capture-mode:2160p60) ;;
     2:hdmi-range:auto|2:hdmi-range:expand|2:hdmi-range:shrink) ;;
     2:edid-source:display|2:edid-source:merged|2:edid-source:internal) ;;
     2:hdr-map:on|2:hdr-map:off) ;;
@@ -24,6 +25,43 @@ fi
 service=elgato4k-capture.service
 if [[ $1 == restart ]]; then
     exec /usr/bin/systemctl restart "$service"
+fi
+
+if [[ $1 == capture-mode ]]; then
+    if [[ $(/usr/bin/systemctl show "$service" --property=FragmentPath --value) != /usr/lib/systemd/system/elgato4k-capture.service ]]; then
+        printf 'The capture presets require the OpenCapture system package service.\n' >&2
+        exit 1
+    fi
+    case "$2" in
+        auto) args= ;;
+        1080p60) args='--format yu12 --size 1920x1080 --fps 60' ;;
+        1440p60) args='--format yu12 --size 2560x1440 --fps 60' ;;
+        2160p60) args='--format yu12 --size 3840x2160 --fps 60' ;;
+    esac
+    config_dir=/etc/opencapture
+    config=$config_dir/bridge-mode.conf
+    /usr/bin/install -d -m 755 "$config_dir"
+    previous=
+    if [[ -f $config ]]; then
+        previous=$(<"$config")
+    fi
+
+    write_mode() {
+        local tmp
+        tmp=$(/usr/bin/mktemp "$config_dir/.bridge-mode.XXXXXXXX")
+        printf '%s\n' "$1" >"$tmp"
+        /usr/bin/chmod 644 "$tmp"
+        /usr/bin/mv -fT "$tmp" "$config"
+    }
+
+    write_mode "OPENCAPTURE_MODE=\"$args\""
+    if ! /usr/bin/systemctl restart "$service"; then
+        write_mode "$previous"
+        /usr/bin/systemctl restart "$service" || true
+        printf 'The bridge could not restart. The previous preset was restored.\n' >&2
+        exit 1
+    fi
+    exit 0
 fi
 
 restore_bridge() {

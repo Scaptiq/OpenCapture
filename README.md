@@ -16,6 +16,10 @@ from the application menu. If you already had the bridge running before the
 upgrade, reboot once to load the new preview device. Device settings use the
 desktop administrator prompt.
 
+Use **Device settings** to choose an automatic or fixed SDR capture preset
+for both OpenCapture and OBS. Applying a preset restarts the bridge. Choose
+**Automatic** to return to the bridge's normal configuration.
+
 ## Desktop roadmap
 
 The 4K X bridge is a system service. Once installed, it starts at boot before

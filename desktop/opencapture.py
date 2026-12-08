@@ -16,6 +16,10 @@ Gst.init(None)
 BRIDGE_LABEL = "OpenCapture Preview"
 DEVICE_ACTIONS = (
     ("Restart capture bridge", ("restart",)),
+    ("Capture preset · Automatic", ("capture-mode", "auto")),
+    ("Capture preset · 1080p60 SDR", ("capture-mode", "1080p60")),
+    ("Capture preset · 1440p60 SDR", ("capture-mode", "1440p60")),
+    ("Capture preset · 4K60 SDR", ("capture-mode", "2160p60")),
     ("HDMI range · Automatic", ("hdmi-range", "auto")),
     ("HDMI range · Expand", ("hdmi-range", "expand")),
     ("HDMI range · Shrink", ("hdmi-range", "shrink")),

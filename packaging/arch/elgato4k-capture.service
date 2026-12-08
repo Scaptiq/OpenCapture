@@ -4,7 +4,8 @@ After=systemd-modules-load.service systemd-udevd.service
 
 [Service]
 ExecStartPre=/usr/bin/modprobe v4l2loopback
-ExecStart=/usr/bin/elgato4k-linux --daemon
+EnvironmentFile=-/etc/opencapture/bridge-mode.conf
+ExecStart=/usr/bin/elgato4k-linux --daemon $OPENCAPTURE_MODE
 Restart=always
 RestartSec=2
 
