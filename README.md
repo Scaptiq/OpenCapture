@@ -14,10 +14,15 @@ In your graphical package manager, install the headers that match the running
 kernel so DKMS can build the loopback module. In Octopi, choose **File →
 Install local package**, select the downloaded desktop package, and confirm the
 transaction. The package adds OpenCapture to the application menu and enables
-the OBS bridge at boot. If the bridge was already running before the upgrade,
-reboot once to load the new preview device. The package backs up the stock files
+the OBS bridge at boot. If the preview device is unavailable after installation
+or after an upgrade that changes the loopback, restart Linux to load the module
+built by DKMS. The package backs up the stock files
 from the legacy CLI installer and preserves capture settings. Device settings
 use the desktop administrator prompt.
+
+OpenCapture uses your desktop's existing audio server. HDMI audio works with
+PulseAudio or the PipeWire PulseAudio service. Both options are listed in the
+graphical package manager if your installation needs one.
 
 Use **Device settings** to choose an automatic or fixed capture preset
 for both OpenCapture and OBS. Applying a preset restarts the bridge. Choose

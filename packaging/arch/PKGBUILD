@@ -1,17 +1,19 @@
 # Build from a full OpenCapture checkout.
 pkgname=opencapture
 pkgver=0.1.0
-pkgrel=18
+pkgrel=19
 pkgdesc='Desktop HDMI capture and independent OBS bridge for the Elgato 4K X'
 arch=('x86_64')
 url='https://github.com/Scaptiq/elgato4k-linux'
 license=('GPL-3.0-or-later')
 depends=('gtk4>=4.20' 'python' 'python-gobject' 'libusb' 'gst-plugin-gtk4' 'gst-plugins-base'
          'gst-plugins-good' 'gst-plugins-bad' 'gst-plugins-ugly' 'gst-libav' 'gst-plugin-va' 'ffmpeg'
-         'v4l2loopback-dkms' 'pulse-native-provider' 'polkit')
+         'v4l2loopback-dkms' 'libpulse' 'polkit')
 makedepends=('cargo')
 optdepends=('linux-cachyos-headers: DKMS headers for the standard CachyOS kernel'
             'linux-headers: DKMS headers for the standard Arch Linux kernel'
+            'pipewire-pulse: HDMI audio on a PipeWire desktop'
+            'pulseaudio: HDMI audio on a PulseAudio desktop'
             'nvidia-utils: NVIDIA NVENC for H.264 and HEVC recording'
             'mesa: AMD VA-API driver for H.264 and HEVC recording'
             'opencapture-v4l2loopback-dkms: P010 loopback for HDR10 capture')
