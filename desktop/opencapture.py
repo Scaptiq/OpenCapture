@@ -107,9 +107,10 @@ DEVICE_SETTINGS = (
 VIDEO_PIPELINE = (
     "v4l2src name=input io-mode=mmap ! queue ! decodebin"
 )
+HDMI_AUDIO_FORMAT = "audio/x-raw,format=S16LE,layout=interleaved,rate=48000,channels=2,channel-mask=(bitmask)0x3"
 AUDIO_CHAIN = (
     "pulsesrc name=audio provide-clock=false ! audioconvert ! audioresample"
-    " ! audio/x-raw,format=S16LE,layout=interleaved,rate=48000,channels=2"
+    f" ! {HDMI_AUDIO_FORMAT}"
     " ! level interval=100000000"
     " ! appsink name=audio_frames emit-signals=true sync=false async=false max-buffers=8 drop=true"
 )
@@ -436,6 +437,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.settings_path = Path(GLib.get_user_config_dir()) / "opencapture" / "settings.json"
         self.container, self.quality, self.listen_level = "mkv", "balanced", 70
         self.encoder = "auto"
+        self.include_hdmi_audio = True
         self.load_preferences()
 
         css = Gtk.CssProvider()
@@ -489,6 +491,9 @@ class CaptureWindow(Gtk.ApplicationWindow):
             encoder = data.get("encoder")
             if isinstance(encoder, str) and encoder in ENCODERS:
                 self.encoder = encoder
+            audio = data.get("include_hdmi_audio")
+            if isinstance(audio, bool):
+                self.include_hdmi_audio = audio
         except (OSError, ValueError):
             pass
 
@@ -500,6 +505,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
             temporary.write_text(json.dumps({
                 "folder": str(self.folder), "container": self.container, "quality": self.quality,
                 "encoder": self.encoder,
+                "include_hdmi_audio": self.include_hdmi_audio,
             }), encoding="utf-8")
             temporary.replace(path)
         except OSError as err:
@@ -512,7 +518,9 @@ class CaptureWindow(Gtk.ApplicationWindow):
     def sync_preferences(self):
         relay = self.hdr_relay or self.record_relay
         video_codec = "HEVC Main 10 · HDR10" if self.hdr_input or relay else "H.264 · SDR"
-        audio_codec = "AAC" if relay else AUDIO_CODECS[self.container]
+        audio_codec = AUDIO_CODECS[self.container] if self.include_hdmi_audio else "Video only"
+        if relay:
+            audio_codec = "AAC"
         quality = "Source quality" if relay else QUALITY[self.quality][0]
         if self.record_backend:
             quality += f" · {self.record_backend}"
@@ -555,6 +563,16 @@ class CaptureWindow(Gtk.ApplicationWindow):
 
             select.connect("notify::selected", changed)
             content.append(select)
+        include_audio = Gtk.CheckButton(label="Record HDMI audio", active=bool(relay or self.include_hdmi_audio))
+        include_audio.set_sensitive(not relay and not self.recording)
+
+        def audio_changed(button):
+            self.include_hdmi_audio = button.get_active()
+            self.sync_preferences()
+            self.save_preferences()
+
+        include_audio.connect("toggled", audio_changed)
+        content.append(include_audio)
         details = Gtk.Label(
             label=("The network HDR source sets the recording quality and supplies HEVC video and AAC audio."
                    if relay else "Automatic can fall back to CPU. HDR10 uses 10-bit HEVC and SDR uses H.264."),
@@ -1016,7 +1034,8 @@ class CaptureWindow(Gtk.ApplicationWindow):
             return Gst.FlowReturn.OK
         if target == "record_audio":
             # The audio server may move a live stream when its device disappears.
-            if not self.audio or audio_source.get_property("current-device") != self.audio:
+            device = self.audio
+            if not device or audio_source.get_property("current-device") != device:
                 return Gst.FlowReturn.OK
             self.last_audio = time.monotonic()
             output = self.monitor_input
@@ -1032,6 +1051,8 @@ class CaptureWindow(Gtk.ApplicationWindow):
                 Thread(target=self.encode_snapshot, args=(sample, destination)).start()
         source = getattr(self, target)
         if source:
+            if target == "record_audio" and self.record_audio_device not in (None, device):
+                return Gst.FlowReturn.OK
             if not sample.get_caps().is_equal(source.get_property("caps")):
                 return Gst.FlowReturn.OK
             incoming = sample.get_buffer()
@@ -1046,7 +1067,10 @@ class CaptureWindow(Gtk.ApplicationWindow):
             buffer = incoming.copy()
             buffer.pts = pts - self.record_origin
             buffer.dts = Gst.CLOCK_TIME_NONE
-            source.emit("push-buffer", buffer)
+            pushed = source.emit("push-buffer", buffer)
+            if (target == "record_audio" and pushed == Gst.FlowReturn.OK
+                    and source is self.record_audio and self.record_audio_device is None):
+                self.record_audio_device = device
         return Gst.FlowReturn.OK
 
     def start_preview(self, device):
@@ -1084,7 +1108,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         preview = self.preview
         recording_device = self.record_audio_device
         self.audio_check_pending = True
-        self.audio_check_after = now + (1 if recording_device else 3)
+        self.audio_check_after = now + (1 if self.record_audio else 3)
 
         def find_device():
             try:
@@ -1357,8 +1381,16 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.recording_rate_sample = (0, now)
         self.recording_fps = None
         self.record_input = source
+        self.record_audio_device = None
+        if audio:
+            # Start the live mixer with one silent S16LE stereo sample at time zero.
+            silence = Gst.Buffer.new_wrapped(bytes(4))
+            silence.pts = 0
+            silence.duration = Gst.SECOND // 48000
+            audio.emit("push-buffer", silence)
+            if not self.audio:
+                self.audio_check_after = 0.0
         self.record_audio = audio
-        self.record_audio_device = self.audio if audio else None
         self.record_relay = relay_keyframe_time
         self.record_backend = backend
         self.record_hardware = hardware_state
@@ -1377,10 +1409,6 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.update_record_stats(time.monotonic())
 
     def raw_recording_pipeline(self, caps, muxer, container, quantizer, hardware):
-        audio_frames = self.audio_capture.get_by_name("audio_frames") if self.audio_capture else None
-        audio_caps = None
-        if audio_frames and time.monotonic() - self.last_audio < 1:
-            audio_caps = audio_frames.get_static_pad("sink").get_current_caps()
         audio_encoder = (
             "avenc_aac perfect-timestamp=true ! aacparse"
             if container == "mp4" else "opusenc perfect-timestamp=true"
@@ -1436,7 +1464,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
                # The live mixer fills missing input with silence and finalizes when audio appsrc ends.
                " max-bytes=0 leaky-type=downstream ! audiomixer latency=200000000"
                f" ! audioconvert ! {audio_encoder} ! queue ! mux.audio_0"
-               if audio_caps else "")
+               if self.include_hdmi_audio else "")
         )
         source = pipeline.get_by_name("input")
         source.set_property("caps", caps)
@@ -1446,7 +1474,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
             pipeline.get_by_name("video_encoder").set_property("option-string", encoder_options(caps, quantizer))
         audio = pipeline.get_by_name("audio")
         if audio:
-            audio.set_property("caps", audio_caps)
+            audio.set_property("caps", Gst.Caps.from_string(HDMI_AUDIO_FORMAT))
         origin = self.preview.get_current_running_time()
         if origin == Gst.CLOCK_TIME_NONE:
             raise RuntimeError("Wait until the preview clock is running.")
@@ -1550,7 +1578,6 @@ class CaptureWindow(Gtk.ApplicationWindow):
             self.record.set_label("Saving…")
             audio = self.record_audio
             self.record_input = self.record_audio = None
-            self.record_audio_device = None
             if self.record_relay:
                 self.recording.send_event(Gst.Event.new_eos())
             else:
@@ -1566,12 +1593,13 @@ class CaptureWindow(Gtk.ApplicationWindow):
 
     def finish_recording(self, error=None):
         self.record_input = self.record_audio = None
+        recorded_hdmi_audio = self.record_audio_device is not None
         self.record_audio_device = None
         self.last_recording_video_counts = self.recording_video_counts()
         pipeline = self.recording
         self.dispose_pipeline(pipeline)
         no_encoded_video = self.record_hardware is not None and not self.record_hardware[2].is_set()
-        empty_hardware_recording = no_encoded_video and pipeline.get_by_name("audio") is None
+        empty_hardware_recording = no_encoded_video and not recorded_hdmi_audio
         if no_encoded_video:
             error = error or "The encoder stopped before producing video."
         self.recording = None

@@ -51,10 +51,12 @@ the boot-time OBS bridge, and the HDR loopback driver.
 
 HDMI audio uses the desktop session's existing PulseAudio or PipeWire
 PulseAudio service. OpenCapture identifies the 4K X by its USB IDs when the
-audio server provides them. If HDMI audio drops out during a recording with
-sound, OpenCapture writes silence until the same source returns. For setup or
-device changes that need administrator access, the desktop presents an
-authentication dialog.
+audio server provides them. **Record HDMI audio** is on by default for local
+recordings. OpenCapture writes silence until audio arrives, including when a
+recording begins before the HDMI audio source appears. After audio arrives,
+it waits for the same source if the connection drops. Clear **Record HDMI audio**
+in **Recording settings** to save video only. For setup or device changes that
+need administrator access, the desktop presents an authentication dialog.
 
 ## Use with OBS
 
