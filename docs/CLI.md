@@ -184,7 +184,7 @@ Switch USB speed mode:
 
 #### `--status`
 Read and display current device settings.
-- **4K X**: Firmware version, USB speed mode, HDMI color range, HDR tone mapping, EDID range policy, and EDID source selection (via UVC Extension Unit reads)
+- **4K X**: Firmware version, USB mode from the product ID, HDMI color range, and hardware HDR tone mapping. EDID source and custom EDID are write-only controls on this card.
 - **4K S**: Firmware version, HDR tone mapping, HDMI color range, EDID mode, audio input, and video scaler state (via HID ReadI2cData protocol, discovered from EGAVDeviceSupport.dll decompilation)
 
 #### `--firmware-version`

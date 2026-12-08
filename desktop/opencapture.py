@@ -914,9 +914,16 @@ class CaptureWindow(Gtk.ApplicationWindow):
         guidance = Gtk.Label(xalign=0, wrap=True)
         guidance.add_css_class("dim-label")
         content.append(guidance)
+        read_status = Gtk.Button(label="Read current settings", halign=Gtk.Align.START)
+        read_status.set_tooltip_text("Read the 4K X firmware, USB mode, HDMI range and tone mapping")
+        content.append(read_status)
+        device_status = Gtk.Label(xalign=0, wrap=True, selectable=True, visible=False)
+        device_status.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        content.append(device_status)
         content.append(Gtk.Separator())
         content.append(Gtk.Label(
-            label="The bridge restarts when you apply a change. End any OpenCapture or OBS recording first.",
+            label="Reading settings or applying changes can briefly interrupt the bridge. "
+                  "End any OpenCapture or OBS recording first.",
             xalign=0, wrap=True,
         ))
 
@@ -945,6 +952,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
             settings.set_sensitive(available)
             options.set_sensitive(available)
             restart.set_sensitive(available)
+            read_status.set_sensitive(available and usb_card() is not None)
             button.set_sensitive(bool(available and value and not issue))
             guidance.set_label(issue or description)
 
@@ -961,13 +969,18 @@ class CaptureWindow(Gtk.ApplicationWindow):
             result.set_label("Stop the recording to change device settings." if self.recording else "")
             update_controls()
 
-        def finished(process, outcome):
+        def finished(process, outcome, action):
             self.control_pending = False
             try:
-                _ok, _stdout, stderr = process.communicate_utf8_finish(outcome)
+                _ok, stdout, stderr = process.communicate_utf8_finish(outcome)
                 if process.get_successful():
-                    options.set_selected(0)
-                    result.set_label("The bridge is reconnecting.")
+                    if action == "read-status":
+                        device_status.set_text((stdout or "").strip() or "No device settings were returned.")
+                        device_status.set_visible(True)
+                        result.set_label("")
+                    else:
+                        options.set_selected(0)
+                        result.set_label("The bridge is reconnecting.")
                 else:
                     result.set_label((stderr or "").strip() or "The request was cancelled or failed.")
             except GLib.Error as err:
@@ -978,6 +991,10 @@ class CaptureWindow(Gtk.ApplicationWindow):
         def request_control(args):
             if self.control_pending or self.recording:
                 return
+            if args[0] == "read-status" and usb_card() is None:
+                result.set_label("Connect the Elgato 4K X before reading its settings.")
+                return
+            device_status.set_visible(False)
             try:
                 process = Gio.Subprocess.new(
                     ["/usr/bin/pkexec", "--disable-internal-agent",
@@ -990,7 +1007,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
             self.control_pending = True
             update_controls()
             result.set_label("Waiting for administrator approval…")
-            process.communicate_utf8_async(None, None, finished)
+            process.communicate_utf8_async(None, None, lambda child, outcome: finished(child, outcome, args[0]))
 
         def apply(_button):
             update_controls()
@@ -1001,6 +1018,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         settings.connect("notify::selected", update_options)
         options.connect("notify::selected", update_controls)
         restart.connect("clicked", lambda _button: request_control(("restart",)))
+        read_status.connect("clicked", lambda _button: request_control(("read-status",)))
         button.connect("clicked", apply)
         update_options()
         dialog.present()

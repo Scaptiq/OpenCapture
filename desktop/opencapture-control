@@ -7,7 +7,7 @@ if [[ $EUID != 0 ]]; then
 fi
 
 case "$#:${1-}:${2-}" in
-    1:restart:) ;;
+    1:restart:|1:read-status:) ;;
     2:capture-mode:auto|2:capture-mode:720p120|2:capture-mode:1080p60|2:capture-mode:1080p120|2:capture-mode:1080p144|2:capture-mode:1080p240) ;;
     2:capture-mode:1440p60|2:capture-mode:1440p120|2:capture-mode:1440p144) ;;
     2:capture-mode:2160p30|2:capture-mode:2160p60|2:capture-mode:2160p60-mjpeg|2:capture-mode:2160p120|2:capture-mode:2160p144) ;;
@@ -33,20 +33,27 @@ if [[ $1 == restart ]]; then
     exec /usr/bin/systemctl restart "$service"
 fi
 
-check_fast_link() {
-    local node vendor product speed='' cards=0
+list_4kx_devices() {
+    local node vendor product
     for node in /sys/bus/usb/devices/*; do
         { IFS= read -r vendor < "$node/idVendor"; } 2>/dev/null || continue
         [[ $vendor == 0fd9 ]] || continue
         { IFS= read -r product < "$node/idProduct"; } 2>/dev/null || continue
         case $product in
-            009b|009c|009d) ;;
-            *) continue ;;
+            009b|009c|009d) printf '%s\n' "$node" ;;
         esac
-        ((++cards))
-        { IFS= read -r speed < "$node/speed"; } 2>/dev/null || speed=''
     done
-    if ((cards == 1)) && [[ $speed =~ ^[0-9]{1,6}$ ]] && ((10#$speed > 0 && 10#$speed < 10000)); then
+}
+
+check_fast_link() {
+    local -a cards
+    local speed=''
+    mapfile -t cards < <(list_4kx_devices)
+    if (( ${#cards[@]} != 1 )); then
+        return 0
+    fi
+    { IFS= read -r speed < "${cards[0]}/speed"; } 2>/dev/null || return 0
+    if [[ $speed =~ ^[0-9]{1,6}$ ]] && ((10#$speed > 0 && 10#$speed < 10000)); then
         printf 'This preset needs a 10 Gbps USB link. The 4K X is connected at %d Mbps.\n' "$((10#$speed))" >&2
         return 1
     fi
@@ -122,10 +129,32 @@ if [[ $1 == capture-mode ]]; then
     exit 0
 fi
 
-if [[ $1 == hdr-map && $2 == on && -f $config ]] &&
+if [[ $1 == hdr-map && ${2-} == on && -f $config ]] &&
     /usr/bin/grep -q -F -e '--format p010' "$config"; then
     printf 'Select an SDR capture preset before turning on hardware tone mapping.\n' >&2
     exit 1
+fi
+
+resume_bridge=yes
+if [[ $1 == read-status ]]; then
+    mapfile -t cards < <(list_4kx_devices)
+    if (( ${#cards[@]} == 0 )); then
+        printf 'Connect the Elgato 4K X before reading its settings.\n' >&2
+        exit 1
+    fi
+    if (( ${#cards[@]} > 1 )); then
+        printf 'Connect only the 4K X whose settings you want to read.\n' >&2
+        exit 1
+    fi
+    state=$(/usr/bin/systemctl show "$service" --property=ActiveState --value)
+    case $state in
+        active|activating|reloading) ;;
+        inactive|failed) resume_bridge=no ;;
+        *) printf 'Wait for the bridge to finish changing state before reading settings.\n' >&2; exit 1 ;;
+    esac
+    device_args=(--status)
+else
+    device_args=("--$1" "$2")
 fi
 
 restore_bridge() {
@@ -138,11 +167,13 @@ restore_bridge() {
     exit "$result"
 }
 
-trap restore_bridge EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-/usr/bin/systemctl stop "$service"
-/usr/bin/timeout --kill-after=2s 15s /usr/bin/elgato4k-linux --device 4k-x "--$1" "$2" || {
+if [[ $resume_bridge == yes ]]; then
+    trap restore_bridge EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    /usr/bin/systemctl stop "$service"
+fi
+/usr/bin/timeout --kill-after=2s 15s /usr/bin/elgato4k-linux --device 4k-x "${device_args[@]}" || {
     result=$?
     if [[ $result == 124 || $result == 137 ]]; then
         printf 'The 4K X did not respond. Check its USB connection before retrying.\n' >&2
