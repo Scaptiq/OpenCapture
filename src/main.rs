@@ -4,6 +4,7 @@
 //! 4K S (HID) capture cards.  Run `elgato4k --help` for usage information.
 
 use std::fmt;
+use std::process::ExitCode;
 
 use elgato4k_linux::*;
 
@@ -41,8 +42,10 @@ impl std::error::Error for CliError {}
 fn print_usage() {
     println!("Elgato 4K X/S Controller - USB Control Tool\n");
     println!("USAGE:");
-    println!("    sudo elgato4k-linux [OPTIONS]\n");
+    println!("    sudo elgato4k-linux [--device <4k-x|4k-s>] [OPTIONS]\n");
     println!("OPTIONS:");
+    println!("    --device <MODEL>            Select 4k-x or 4k-s for status, firmware, or settings");
+    println!("                                Place this option before the command");
     println!("    --diagnose                  Inspect USB link and V4L2 formats without detaching drivers");
     println!("    --capture                   High-throughput USB bulk capture/bridge (4K X only)");
     println!("                                Options: --format <nv12|mjpg|yuyv|yu12|bgr3|p010>");
@@ -80,6 +83,7 @@ fn print_usage() {
     println!("                                Values: on, off\n");
     println!("    --usb-speed <VALUE>         Set USB speed mode (4K X only)");
     println!("                                Values: 5g, 10g");
+    println!("                                Use alone with an optional --device prefix");
     println!("                                WARNING: Device will disconnect and");
     println!("                                re-enumerate with a different PID\n");
     println!("    --help, -h                  Show this help message\n");
@@ -89,8 +93,8 @@ fn print_usage() {
     println!("    sudo elgato4k-linux --hdr-map on");
     println!("    sudo elgato4k-linux --hdmi-range expand --hdr-map on");
     println!("    sudo elgato4k-linux --edid-source display --hdmi-range auto");
-    println!("    sudo elgato4k-linux --custom-edid on");
-    println!("    sudo elgato4k-linux --audio-input analog  # 4K S only");
+    println!("    sudo elgato4k-linux --device 4k-x --custom-edid on");
+    println!("    sudo elgato4k-linux --device 4k-s --audio-input analog");
     println!("    sudo elgato4k-linux --video-scaler on     # 4K S only");
     println!("    sudo elgato4k-linux --usb-speed 10g");
     println!("\nSUPPORTED DEVICES:");
@@ -376,52 +380,104 @@ fn parse_daemon_args(
     Ok((config_path, overrides))
 }
 
-fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<String> = std::env::args().collect();
+fn parse_device_selector(
+    args: &[String],
+) -> Result<(Option<DeviceModel>, &[String]), Box<dyn std::error::Error>> {
+    let (model, remaining) = match args {
+        [option, value, remaining @ ..] if option == "--device" => {
+            let model = match value.as_str() {
+                "4k-x" => DeviceModel::Elgato4KX,
+                "4k-s" => DeviceModel::Elgato4KS,
+                _ => {
+                    return Err(CliError::InvalidArgument {
+                        arg: "--device",
+                        value: value.clone(),
+                        valid: "4k-x, 4k-s",
+                    }
+                    .into());
+                }
+            };
+            (Some(model), remaining)
+        }
+        [option] if option == "--device" => {
+            return Err(CliError::MissingArgumentValue(option.clone()).into());
+        }
+        _ => (None, args),
+    };
 
-    if args.len() < 2 || args.iter().any(|a| a == "--help" || a == "-h") {
+    if remaining
+        .iter()
+        .any(|arg| arg == "--device" || arg.starts_with("--device="))
+    {
+        return Err("Use --device <4k-x|4k-s> once, before the command".into());
+    }
+    if model.is_some()
+        && (remaining.is_empty()
+            || remaining.iter().any(|arg| {
+                matches!(
+                    arg.as_str(),
+                    "--capture" | "--daemon" | "--diagnose" | "--install" | "--uninstall"
+                )
+            }))
+    {
+        return Err("--device requires a status, firmware, or settings command".into());
+    }
+    Ok((model, remaining))
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let command_line: Vec<String> = std::env::args().collect();
+
+    if command_line.len() < 2 || command_line.iter().any(|a| a == "--help" || a == "-h") {
         print_usage();
         return Ok(());
     }
 
+    let (model, args) = parse_device_selector(&command_line[1..])?;
+
     // Speed changes invalidate the USB handle; do not silently skip other
     // options or send subsequent settings to the disconnected device.
-    if args.iter().any(|a| a == "--usb-speed") && args.len() != 3 {
+    if args.iter().any(|a| a == "--usb-speed")
+        && !matches!(args, [flag, _] if flag == "--usb-speed")
+    {
         return Err("--usb-speed must be used alone; apply other settings before switching speed".into());
     }
     if args.iter().any(|a| a == "--diagnose") {
-        if args.len() != 2 {
+        if args.len() != 1 {
             return Err("--diagnose must be used alone".into());
         }
         diagnose_capture()?;
         return Ok(());
     }
     if args.iter().any(|a| a == "--install") {
-        if args.len() != 2 {
+        if args.len() != 1 {
             return Err("--install must be used alone".into());
         }
         install_plug_and_play()?;
         return Ok(());
     }
     if args.iter().any(|a| a == "--uninstall") {
-        if args.len() != 2 {
+        if args.len() != 1 {
             return Err("--uninstall must be used alone".into());
         }
         uninstall_plug_and_play()?;
         return Ok(());
     }
     if args.iter().any(|a| a == "--daemon") {
-        let (config_path, overrides) = parse_daemon_args(&args)?;
+        let (config_path, overrides) = parse_daemon_args(&command_line)?;
         run_daemon(config_path.as_deref(), &overrides)?;
         return Ok(());
     }
     if args.iter().any(|a| a == "--capture") {
-        let opts = parse_capture_options(&args)?;
+        let opts = parse_capture_options(&command_line)?;
         run_capture(&opts)?;
         return Ok(());
     }
 
-    let device = ElgatoDevice::open()?;
+    let device = match model {
+        Some(model) => ElgatoDevice::open_model(model)?,
+        None => ElgatoDevice::open()?,
+    };
 
     // Handle flags that don't require a value
     if args.iter().any(|a| a == "--status") {
@@ -435,7 +491,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let mut i = 1;
+    let mut i = 0;
     let mut settings_applied = false;
 
     while i < args.len() {
@@ -520,9 +576,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 settings_applied = true;
             }
             _ => {
-                eprintln!("Error: Unknown option '{}'", arg);
                 print_usage();
-                return Err("Unknown option".into());
+                return Err(format!("Unknown option '{arg}'").into());
             }
         }
 
@@ -542,15 +597,55 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let result = run();
-    check_for_update();
-    result
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => {
+            check_for_update();
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("Error: {error}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leading_device_selector_preserves_control_arguments() {
+        let args = ["--device", "4k-x", "--usb-speed", "10g"].map(String::from);
+        let (model, remaining) = parse_device_selector(&args).unwrap();
+        assert_eq!(model, Some(DeviceModel::Elgato4KX));
+        assert_eq!(remaining, &args[2..]);
+
+        let args = ["--device", "4k-s", "--status"].map(String::from);
+        assert_eq!(
+            parse_device_selector(&args).unwrap(),
+            (Some(DeviceModel::Elgato4KS), &args[2..])
+        );
+        assert_eq!(
+            parse_device_selector(&args[2..]).unwrap(),
+            (None, &args[2..])
+        );
+    }
+
+    #[test]
+    fn invalid_device_selectors_are_rejected_during_argument_parsing() {
+        for (command, message) in [
+            ("--device", "requires a value"),
+            ("--device other --status", "Valid values: 4k-x, 4k-s"),
+            ("--status --device 4k-x", "once, before the command"),
+            ("--device 4k-x --device 4k-s --status", "once, before the command"),
+            ("--device 4k-x --capture", "requires a status, firmware, or settings command"),
+        ] {
+            let args: Vec<_> = command.split_whitespace().map(String::from).collect();
+            let error = parse_device_selector(&args).unwrap_err();
+            assert!(error.to_string().contains(message), "{error}");
+        }
+    }
 
     #[test]
     fn extract_tag_with_v_prefix() {

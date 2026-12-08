@@ -51,39 +51,40 @@ BRIDGE_MESSAGES = {
 QUALITY = {"compact": ("Compact", 28), "balanced": ("Balanced", 23), "high": ("High quality", 18)}
 FORMATS = {"mkv": "MKV", "mp4": "MP4"}
 AUDIO_CODECS = {"mkv": "Opus", "mp4": "AAC"}
-DEVICE_ACTIONS = (
-    ("Restart capture bridge", ("restart",)),
-    ("Capture preset · Automatic", ("capture-mode", "auto")),
-    ("Capture preset · 720p120 SDR", ("capture-mode", "720p120")),
-    ("Capture preset · 1080p60 SDR", ("capture-mode", "1080p60")),
-    ("Capture preset · 1080p120 SDR", ("capture-mode", "1080p120")),
-    ("Capture preset · 1080p144 SDR (MJPEG)", ("capture-mode", "1080p144")),
-    ("Capture preset · 1080p240 SDR (MJPEG)", ("capture-mode", "1080p240")),
-    ("Capture preset · 1440p60 SDR", ("capture-mode", "1440p60")),
-    ("Capture preset · 1440p120 SDR (MJPEG)", ("capture-mode", "1440p120")),
-    ("Capture preset · 1440p144 SDR (MJPEG)", ("capture-mode", "1440p144")),
-    ("Capture preset · 4K60 SDR", ("capture-mode", "2160p60")),
-    ("Capture preset · 4K120 SDR (MJPEG)", ("capture-mode", "2160p120")),
-    ("Capture preset · 4K144 SDR (MJPEG)", ("capture-mode", "2160p144")),
-    ("Capture preset · Automatic HDR10", ("capture-mode", "hdr-auto")),
-    ("Capture preset · 720p120 HDR10", ("capture-mode", "hdr-720p120")),
-    ("Capture preset · 1080p60 HDR10", ("capture-mode", "hdr-1080p60")),
-    ("Capture preset · 1080p120 HDR10 (10 Gbps)", ("capture-mode", "hdr-1080p120")),
-    ("Capture preset · 1440p30 HDR10", ("capture-mode", "hdr-1440p30")),
-    ("Capture preset · 1440p60 HDR10 (10 Gbps)", ("capture-mode", "hdr-1440p60")),
-    ("Capture preset · 4K30 HDR10 (10 Gbps)", ("capture-mode", "hdr-2160p30")),
-    ("HDMI range · Automatic", ("hdmi-range", "auto")),
-    ("HDMI range · Expand", ("hdmi-range", "expand")),
-    ("HDMI range · Shrink", ("hdmi-range", "shrink")),
-    ("EDID · Passthrough display", ("edid-source", "display")),
-    ("EDID · Merged", ("edid-source", "merged")),
-    ("EDID · Internal", ("edid-source", "internal")),
-    ("Custom EDID preset · On", ("custom-edid", "on")),
-    ("Custom EDID preset · Off", ("custom-edid", "off")),
-    ("HDR to SDR tone mapping · On", ("hdr-map", "on")),
-    ("HDR to SDR tone mapping · Off", ("hdr-map", "off")),
-    ("USB mode · 5 Gbps", ("usb-speed", "5g")),
-    ("USB mode · 10 Gbps", ("usb-speed", "10g")),
+CAPTURE_PRESETS = {
+    "auto": "Automatic",
+    "720p120": "720p120 SDR",
+    "1080p60": "1080p60 SDR",
+    "1080p120": "1080p120 SDR",
+    "1080p144": "1080p144 SDR (MJPEG)",
+    "1080p240": "1080p240 SDR (MJPEG)",
+    "1440p60": "1440p60 SDR",
+    "1440p120": "1440p120 SDR (MJPEG)",
+    "1440p144": "1440p144 SDR (MJPEG)",
+    "2160p60": "4K60 SDR",
+    "2160p120": "4K120 SDR (MJPEG)",
+    "2160p144": "4K144 SDR (MJPEG)",
+    "hdr-auto": "Automatic HDR10",
+    "hdr-720p120": "720p120 HDR10",
+    "hdr-1080p60": "1080p60 HDR10",
+    "hdr-1080p120": "1080p120 HDR10 (10 Gbps)",
+    "hdr-1440p30": "1440p30 HDR10",
+    "hdr-1440p60": "1440p60 HDR10 (10 Gbps)",
+    "hdr-2160p30": "4K30 HDR10 (10 Gbps)",
+}
+DEVICE_SETTINGS = (
+    ("Capture preset", "capture-mode", CAPTURE_PRESETS,
+     "Enable HDR on your HDMI source before choosing an HDR10 preset."),
+    ("HDMI range", "hdmi-range", {"auto": "Automatic", "expand": "Expand", "shrink": "Shrink"},
+     "Match the color range of the HDMI source."),
+    ("EDID source", "edid-source", {"display": "Passthrough display", "merged": "Merged", "internal": "Internal"},
+     "Choose which display capabilities the 4K X advertises to the HDMI source."),
+    ("Custom EDID preset", "custom-edid", {"on": "On", "off": "Off"},
+     "Enable or disable the preset stored on the 4K X."),
+    ("HDR to SDR tone mapping", "hdr-map", {"on": "On", "off": "Off"},
+     "Select an SDR capture preset before turning on the card's tone mapping."),
+    ("USB mode", "usb-speed", {"5g": "5 Gbps", "10g": "10 Gbps"},
+     "Changing USB mode temporarily disconnects the 4K X."),
 )
 VIDEO_PIPELINE = (
     "v4l2src name=input io-mode=mmap ! queue ! decodebin"
@@ -148,10 +149,7 @@ def configured_capture_preset(service, path=BRIDGE_MODE, legacy_path=LEGACY_CAPT
             field, _, value = line.partition("=")
             if field.strip().upper() in inherited and value.strip().strip("\"'").strip().lower() != "auto":
                 return "Custom bridge configuration"
-    label = next(
-        (label.split(" · ", 1)[1] for label, args in DEVICE_ACTIONS if args == ("capture-mode", key)),
-        None,
-    )
+    label = CAPTURE_PRESETS.get(key)
     return label if label and label.endswith(" (MJPEG)") == is_mjpeg else "Custom arguments"
 
 
@@ -634,7 +632,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
 
     def show_device_settings(self, _button):
         dialog = Gtk.Window(title="Device settings", modal=True, transient_for=self, destroy_with_parent=True)
-        dialog.set_default_size(440, -1)
+        dialog.set_default_size(460, -1)
         content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
         for side in ("top", "bottom", "start", "end"):
             getattr(content, f"set_margin_{side}")(18)
@@ -648,50 +646,68 @@ class CaptureWindow(Gtk.ApplicationWindow):
             return False
 
         dialog.connect("close-request", closed)
-        warning = Gtk.Label(
-            label="Applying a change interrupts capture in OpenCapture and OBS. End any recording first.\n\n"
-                  "Enable HDR on your HDMI source before choosing an HDR10 preset.",
+        form = Gtk.Grid(column_spacing=16, row_spacing=10)
+        content.append(form)
+        settings = Gtk.DropDown.new_from_strings([label for label, _flag, _choices, _help in DEVICE_SETTINGS])
+        options = Gtk.DropDown(hexpand=True)
+        for row, (title, dropdown) in enumerate((("_Setting", settings), ("_New value", options))):
+            label = Gtk.Label(label=title, use_underline=True, xalign=0)
+            label.set_mnemonic_widget(dropdown)
+            form.attach(label, 0, row, 1, 1)
+            form.attach(dropdown, 1, row, 1, 1)
+        guidance = Gtk.Label(xalign=0, wrap=True)
+        guidance.add_css_class("dim-label")
+        content.append(guidance)
+        content.append(Gtk.Separator())
+        content.append(Gtk.Label(
+            label="The bridge restarts when you apply a change. End any OpenCapture or OBS recording first.",
             xalign=0, wrap=True,
-        )
-        content.append(warning)
-        actions = (("Select a device action", ()), *DEVICE_ACTIONS)
-        options = Gtk.DropDown.new_from_strings([label for label, _ in actions])
-        content.append(options)
-        button = Gtk.Button(label="Apply and restart bridge", sensitive=False)
+        ))
+
+        footer = Gtk.Box(spacing=8, halign=Gtk.Align.END)
+        restart = Gtk.Button(label="Restart bridge")
+        button = Gtk.Button(label="Apply setting")
         button.add_css_class("suggested-action")
-        content.append(button)
+        footer.append(restart)
+        footer.append(button)
+        content.append(footer)
         result = Gtk.Label(xalign=0, wrap=True, selectable=True)
         content.append(result)
         if self.recording:
             result.set_label("Stop the recording to change device settings.")
 
-        def update_apply(*_args):
-            selected = options.get_selected_item()
-            button.set_sensitive(
-                selected is not None and options.get_selected() > 0
-                and not self.control_pending and not self.recording
-            )
+        def update_controls(*_args):
+            available = not self.control_pending and not self.recording
+            settings.set_sensitive(available)
+            options.set_sensitive(available)
+            restart.set_sensitive(available)
+            button.set_sensitive(bool(available and options.get_selected_item() and options.get_selected() > 0))
 
-        options.connect("notify::selected", update_apply)
+        def update_options(*_args):
+            _label, _flag, choices, description = DEVICE_SETTINGS[settings.get_selected()]
+            options.set_model(Gtk.StringList.new(["Select a value", *choices.values()]))
+            options.set_selected(0)
+            guidance.set_label(description)
+            result.set_label("Stop the recording to change device settings." if self.recording else "")
+            update_controls()
 
         def finished(process, outcome):
             self.control_pending = False
-            options.set_sensitive(True)
-            update_apply()
-            self.update_device_preset_label()
             try:
                 _ok, _stdout, stderr = process.communicate_utf8_finish(outcome)
                 if process.get_successful():
-                    result.set_label("Done. The bridge is reconnecting.")
+                    options.set_selected(0)
+                    result.set_label("The bridge is reconnecting.")
                 else:
-                    result.set_label((stderr or "").strip() or "The change was cancelled or failed.")
+                    result.set_label((stderr or "").strip() or "The request was cancelled or failed.")
             except GLib.Error as err:
                 result.set_label(err.message)
+            update_controls()
+            self.update_device_preset_label()
 
-        def apply(_button):
-            if self.control_pending or self.recording or not button.get_sensitive():
+        def request_control(args):
+            if self.control_pending or self.recording:
                 return
-            _, args = actions[options.get_selected()]
             try:
                 process = Gio.Subprocess.new(
                     ["/usr/bin/pkexec", "--disable-internal-agent",
@@ -702,12 +718,21 @@ class CaptureWindow(Gtk.ApplicationWindow):
                 result.set_label(err.message)
                 return
             self.control_pending = True
-            button.set_sensitive(False)
-            options.set_sensitive(False)
+            update_controls()
             result.set_label("Waiting for administrator approval…")
             process.communicate_utf8_async(None, None, finished)
 
+        def apply(_button):
+            if button.get_sensitive():
+                _label, flag, choices, _description = DEVICE_SETTINGS[settings.get_selected()]
+                value = tuple(choices)[options.get_selected() - 1]
+                request_control((flag, value))
+
+        settings.connect("notify::selected", update_options)
+        options.connect("notify::selected", update_controls)
+        restart.connect("clicked", lambda _button: request_control(("restart",)))
         button.connect("clicked", apply)
+        update_options()
         dialog.present()
 
     def watch(self, pipeline):

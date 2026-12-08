@@ -51,8 +51,9 @@ Add **Video Capture Device (V4L2)** and select **Elgato 4K X (Bridge)**.
 The bridge runs independently of the desktop app. OBS can use the card's HDMI
 audio as a separate audio input.
 
-**Device settings** changes the shared capture preset. End any recording
-before applying a change. If OBS holds the old loopback format, close the app
+To change the shared preset, open **Device settings**, select **Capture preset**
+and a new value, then select **Apply setting**. End any recording before
+applying a change. If OBS holds the old loopback format, close the app
 using that input so the bridge can retry. High-rate SDR presets include
 1080p240, 1440p144, and 4K144 over MJPEG when advertised by the card. Set the
 matching OBS source format and recording frame rate.

@@ -29,8 +29,17 @@ pub struct ElgatoDevice {
 impl ElgatoDevice {
     /// Scan the USB bus, open the first supported device, and claim its interface.
     pub fn open() -> Result<Self, ElgatoError> {
+        Self::open_target(None)
+    }
+
+    /// Open the first connected device of the specified model and claim its interface.
+    pub fn open_model(model: DeviceModel) -> Result<Self, ElgatoError> {
+        Self::open_target(Some(model))
+    }
+
+    fn open_target(model: Option<DeviceModel>) -> Result<Self, ElgatoError> {
         let context = Context::new()?;
-        let found = Self::find_device(&context)?;
+        let found = Self::find_device(&context, model)?;
         Self::open_device(&found.device, found.model, found.pid)
     }
 
@@ -166,7 +175,10 @@ impl ElgatoDevice {
         Ok(())
     }
 
-    fn find_device(context: &Context) -> Result<FoundDevice, ElgatoError> {
+    fn find_device(
+        context: &Context,
+        requested_model: Option<DeviceModel>,
+    ) -> Result<FoundDevice, ElgatoError> {
         for device in context.devices()?.iter() {
             let desc = match device.device_descriptor() {
                 Ok(d) => d,
@@ -178,20 +190,23 @@ impl ElgatoDevice {
 
             let pid = desc.product_id();
 
-            for &(known_pid, _) in PIDS_4KX {
-                if pid == known_pid {
-                    return Ok(FoundDevice { device, model: DeviceModel::Elgato4KX, pid });
-                }
-            }
+            let model = if PIDS_4KX.iter().any(|&(known_pid, _)| pid == known_pid) {
+                DeviceModel::Elgato4KX
+            } else if PIDS_4KS.iter().any(|&(known_pid, _)| pid == known_pid) {
+                DeviceModel::Elgato4KS
+            } else {
+                continue;
+            };
 
-            for &(known_pid, _) in PIDS_4KS {
-                if pid == known_pid {
-                    return Ok(FoundDevice { device, model: DeviceModel::Elgato4KS, pid });
-                }
+            if requested_model.is_none_or(|requested| requested == model) {
+                return Ok(FoundDevice { device, model, pid });
             }
         }
 
-        Err(ElgatoError::DeviceNotFound)
+        Err(match requested_model {
+            Some(model) => ElgatoError::DeviceModelNotFound(model),
+            None => ElgatoError::DeviceNotFound,
+        })
     }
 }
 

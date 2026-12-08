@@ -95,13 +95,13 @@ sudo elgato4k-linux --hdmi-range expand
 sudo elgato4k-linux --edid-source display
 
 # Enable custom EDID preset (4K X only)
-sudo elgato4k-linux --custom-edid on
+sudo elgato4k-linux --device 4k-x --custom-edid on
 
 # Switch USB speed to 10Gbps (4K X only)
-sudo elgato4k-linux --usb-speed 10g
+sudo elgato4k-linux --device 4k-x --usb-speed 10g
 
 # Switch audio input to analog (4K S only)
-sudo elgato4k-linux --audio-input analog
+sudo elgato4k-linux --device 4k-s --audio-input analog
 
 # Enable video scaler (4K S only)
 sudo elgato4k-linux --video-scaler on
@@ -113,7 +113,7 @@ sudo elgato4k-linux --hdr-map on --hdmi-range expand --edid-source display
 sudo elgato4k-linux --status
 
 # Read firmware version
-sudo elgato4k-linux --firmware-version
+sudo elgato4k-linux --device 4k-s --firmware-version
 
 # Benchmark high-throughput bulk capture (bypasses uvcvideo 5x16 KiB URB limit)
 sudo elgato4k-linux --capture --format nv12 --size 3840x2160 --fps 60 --duration 5
@@ -124,6 +124,13 @@ sudo elgato4k-linux --capture --format nv12 --size 2560x1440 --fps 60 --v4l2-out
 ```
 
 ### Command Reference
+
+#### `--device <4k-x|4k-s>`
+
+Place this option first to target the first connected card of the selected
+model for `--status`, `--firmware-version`, or device settings. Without the
+selector, commands use the first supported card. USB speed switching can use
+the selector and must be the only setting in that command.
 
 #### `--hdmi-range <VALUE>` / `--edid-range <VALUE>`
 Set HDMI color range (EDID range policy):

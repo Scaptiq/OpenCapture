@@ -114,4 +114,10 @@ trap restore_bridge EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 /usr/bin/systemctl stop "$service"
-/usr/bin/timeout --kill-after=2s 15s /usr/bin/elgato4k-linux "--$1" "$2"
+/usr/bin/timeout --kill-after=2s 15s /usr/bin/elgato4k-linux --device 4k-x "--$1" "$2" || {
+    result=$?
+    if [[ $result == 124 || $result == 137 ]]; then
+        printf 'The 4K X did not respond. Check its USB connection before retrying.\n' >&2
+    fi
+    exit "$result"
+}

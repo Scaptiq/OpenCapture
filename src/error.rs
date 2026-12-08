@@ -6,6 +6,8 @@
 
 use thiserror::Error;
 
+use crate::settings::DeviceModel;
+
 /// Top-level error type for all elgato4k operations.
 #[derive(Debug, Error)]
 pub enum ElgatoError {
@@ -13,6 +15,10 @@ pub enum ElgatoError {
     #[error("Elgato 4K X or 4K S not found. Make sure it's connected.\n\
              Known PIDs: 4K X (009b, 009c, 009d), 4K S (00ae, 00af)")]
     DeviceNotFound,
+
+    /// The explicitly requested model was not found on the USB bus.
+    #[error("Elgato {0} not found. Make sure it is connected.")]
+    DeviceModelNotFound(DeviceModel),
 
     /// A USB/libusb transport error occurred.
     #[error("USB error: {0}")]
