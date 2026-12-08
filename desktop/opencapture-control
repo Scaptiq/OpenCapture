@@ -8,7 +8,8 @@ fi
 
 case "$#:${1-}:${2-}" in
     1:restart:) ;;
-    2:capture-mode:auto|2:capture-mode:1080p60|2:capture-mode:1440p60|2:capture-mode:2160p60) ;;
+    2:capture-mode:auto|2:capture-mode:720p120|2:capture-mode:1080p60|2:capture-mode:1080p120|2:capture-mode:1080p144|2:capture-mode:1080p240) ;;
+    2:capture-mode:1440p60|2:capture-mode:1440p120|2:capture-mode:1440p144|2:capture-mode:2160p60|2:capture-mode:2160p120|2:capture-mode:2160p144) ;;
     2:capture-mode:hdr-auto|2:capture-mode:hdr-720p120|2:capture-mode:hdr-1080p60|2:capture-mode:hdr-1080p120|2:capture-mode:hdr-1440p30|2:capture-mode:hdr-1440p60|2:capture-mode:hdr-2160p30) ;;
     2:hdmi-range:auto|2:hdmi-range:expand|2:hdmi-range:shrink) ;;
     2:edid-source:display|2:edid-source:merged|2:edid-source:internal) ;;
@@ -37,9 +38,17 @@ if [[ $1 == capture-mode ]]; then
     fi
     case "$2" in
         auto) args= ;;
+        720p120) args='--format yu12 --size 1280x720 --fps 120' ;;
         1080p60) args='--format yu12 --size 1920x1080 --fps 60' ;;
+        1080p120) args='--format yu12 --size 1920x1080 --fps 120' ;;
+        1080p144) args='--format mjpg --size 1920x1080 --fps 144' ;;
+        1080p240) args='--format mjpg --size 1920x1080 --fps 240' ;;
         1440p60) args='--format yu12 --size 2560x1440 --fps 60' ;;
+        1440p120) args='--format mjpg --size 2560x1440 --fps 120' ;;
+        1440p144) args='--format mjpg --size 2560x1440 --fps 144' ;;
         2160p60) args='--format yu12 --size 3840x2160 --fps 60' ;;
+        2160p120) args='--format mjpg --size 3840x2160 --fps 120' ;;
+        2160p144) args='--format mjpg --size 3840x2160 --fps 144' ;;
         hdr-auto) args='--format p010' ;;
         hdr-720p120) args='--format p010 --size 1280x720 --fps 120' ;;
         hdr-1080p60) args='--format p010 --size 1920x1080 --fps 60' ;;

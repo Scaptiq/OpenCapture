@@ -27,6 +27,11 @@ graphical package manager if your installation needs one.
 Use **Device settings** to choose an automatic or fixed capture preset
 for both OpenCapture and OBS. Applying a preset restarts the bridge. Choose
 **Automatic** to return to the bridge's normal configuration.
+For SDR capture, the high-frame-rate presets include 1080p240, 1440p144,
+and 4K144 over MJPEG. Availability depends on the modes advertised by the
+connected card. To record at those rates in OBS, select MJPEG in the V4L2 source
+and configure the matching resolution and frame rate in OBS.
+[Elgato capture format matrix](https://help.elgato.com/hc/en-us/articles/23479175821069-Elgato-Game-Capture-4K-X-Supported-Resolutions-and-Frame-Rates)
 
 Press **Record** to save video and available HDMI audio. The toolbar shows the
 elapsed time and current file size. **Recording settings** lets you choose the

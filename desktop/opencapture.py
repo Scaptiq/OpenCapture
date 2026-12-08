@@ -54,9 +54,17 @@ AUDIO_CODECS = {"mkv": "Opus", "mp4": "AAC"}
 DEVICE_ACTIONS = (
     ("Restart capture bridge", ("restart",)),
     ("Capture preset · Automatic", ("capture-mode", "auto")),
+    ("Capture preset · 720p120 SDR", ("capture-mode", "720p120")),
     ("Capture preset · 1080p60 SDR", ("capture-mode", "1080p60")),
+    ("Capture preset · 1080p120 SDR", ("capture-mode", "1080p120")),
+    ("Capture preset · 1080p144 SDR (MJPEG)", ("capture-mode", "1080p144")),
+    ("Capture preset · 1080p240 SDR (MJPEG)", ("capture-mode", "1080p240")),
     ("Capture preset · 1440p60 SDR", ("capture-mode", "1440p60")),
+    ("Capture preset · 1440p120 SDR (MJPEG)", ("capture-mode", "1440p120")),
+    ("Capture preset · 1440p144 SDR (MJPEG)", ("capture-mode", "1440p144")),
     ("Capture preset · 4K60 SDR", ("capture-mode", "2160p60")),
+    ("Capture preset · 4K120 SDR (MJPEG)", ("capture-mode", "2160p120")),
+    ("Capture preset · 4K144 SDR (MJPEG)", ("capture-mode", "2160p144")),
     ("Capture preset · Automatic HDR10", ("capture-mode", "hdr-auto")),
     ("Capture preset · 720p120 HDR10", ("capture-mode", "hdr-720p120")),
     ("Capture preset · 1080p60 HDR10", ("capture-mode", "hdr-1080p60")),
@@ -104,6 +112,7 @@ def configured_capture_preset(service, path=BRIDGE_MODE, legacy_path=LEGACY_CAPT
         return "Unavailable"
     entries = [line for line in lines if not line.startswith(("#", ";"))]
     key = "auto"
+    is_mjpeg = False
     if entries:
         if len(entries) != 1:
             return "Custom arguments"
@@ -115,13 +124,14 @@ def configured_capture_preset(service, path=BRIDGE_MODE, legacy_path=LEGACY_CAPT
             key = "hdr-auto"
         elif args:
             mode = re.fullmatch(
-                r"--format (yu12|p010) --size (1280x720|1920x1080|2560x1440|3840x2160) --fps (30|60|120)",
+                r"--format (yu12|mjpg|p010) --size (1280x720|1920x1080|2560x1440|3840x2160) --fps (30|60|120|144|240)",
                 " ".join(args),
             )
             if not mode:
                 return "Custom arguments"
             color, size, fps = mode.groups()
             key = ("hdr-" if color == "p010" else "") + size.split("x")[1] + "p" + fps
+            is_mjpeg = color == "mjpg"
     if key in {"auto", "hdr-auto"}:
         try:
             legacy = legacy_path.read_text().splitlines()
@@ -136,10 +146,11 @@ def configured_capture_preset(service, path=BRIDGE_MODE, legacy_path=LEGACY_CAPT
             field, _, value = line.partition("=")
             if field.strip().upper() in inherited and value.strip().strip("\"'").strip().lower() != "auto":
                 return "Custom bridge configuration"
-    return next(
+    label = next(
         (label.split(" · ", 1)[1] for label, args in DEVICE_ACTIONS if args == ("capture-mode", key)),
-        "Custom arguments",
+        None,
     )
+    return label if label and label.endswith(" (MJPEG)") == is_mjpeg else "Custom arguments"
 
 
 def loopback_device(label):
