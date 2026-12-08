@@ -189,3 +189,16 @@ VMware guest verified `--capture` at `1080p60/120 NV12`, `1440p60 NV12`, `4K30 N
 `4K30 P010`, and `4K60/120/144 MJPG` (with `4K60 NV12` reaching the ~532 MiB/s
 VMware USB passthrough ceiling; bare-metal Windows verified 60 fps `4K60 NV12`
 and 120 fps `4K120 MJPG` on the same physical hardware).
+
+## Testing HDR through VMware VMnet
+
+With the 4K X connected to the Windows host, OBS can send HEVC Main 10 and AAC
+in MPEG-TS to UDP port 24581 on the guest's VMnet address. Set a one-second OBS
+keyframe interval to shorten the wait when starting a recording. In the guest,
+run `/usr/lib/opencapture/vmnet_ingress.py` with Python as the desktop user and
+pass the VMnet address with `--listen`. Keep VMware USB passthrough disabled
+for this setup.
+
+OpenCapture displays **Source quality** while the relay is present. MKV and MP4
+keep the source HEVC and AAC streams. Preview decoding and tone mapping run
+separately from recording.

@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-labelledby="title">
+  <title id="title">OpenCapture</title>
+  <rect x="4" y="4" width="120" height="120" rx="26" fill="#252e3a" stroke="#718496" stroke-width="2"/>
+  <g fill="none" stroke="#80dbc2" stroke-width="9" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M72 40H40a11 11 0 0 0-11 11v1m0 24v1a11 11 0 0 0 11 11h48a11 11 0 0 0 11-11V62"/>
+    <path d="M24 64h42m-11-11 11 11-11 11"/>
+  </g>
+  <circle cx="98" cy="40" r="10" fill="#fc8d6a"/>
+</svg>

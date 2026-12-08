@@ -8,7 +8,7 @@ The companion also adds dedicated loopbacks for HDR conversion and the SDR
 preview so that OpenCapture and OBS can read separately.
 
 Download `opencapture-v4l2loopback-dkms-*-any.pkg.tar.zst` from the same
-OpenCapture release as the desktop package. [GitHub Releases](https://github.com/Scaptiq/elgato4k-linux/releases)
+OpenCapture build as the desktop package. [GitHub builds](https://github.com/Scaptiq/OpenCapture/actions/workflows/release.yml)
 
 Install the file through your graphical package manager and confirm replacement
 of the standard `v4l2loopback-dkms` package. DKMS requires the headers that match
