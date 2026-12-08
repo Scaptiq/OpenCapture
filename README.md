@@ -51,6 +51,12 @@ To use the card's hardware HDR-to-SDR conversion, select an SDR preset and
 apply **HDR to SDR tone mapping · On**. An applied device setting restarts the
 system bridge and can interrupt preview and OBS.
 
+On native Linux, OpenCapture can use NVIDIA NVENC or VA-API for HDR10 encoding.
+The installed driver must expose a HEVC Main 10 encoder for the incoming mode.
+AMD graphics use the Mesa VA-API driver on Arch and CachyOS. When the hardware
+path does not support the signal or its HDR metadata, OpenCapture uses x265.
+The recording profile shows which encoder is active.
+
 For a VMware test with the 4K X connected to the Windows host, OBS can send
 HEVC Main 10 and AAC in MPEG-TS to UDP port 24581 on the guest's VMnet address.
 Set the OBS keyframe interval to one second for a short wait when starting a

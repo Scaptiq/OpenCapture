@@ -5,8 +5,9 @@ import subprocess
 
 import gi
 
+gi.require_version("Gst", "1.0")
 gi.require_version("GstVideo", "1.0")
-from gi.repository import GstVideo
+from gi.repository import Gst, GstVideo
 
 FULL_RANGE = getattr(GstVideo.VideoColorRange, "0_255")
 HDR_TO_LINEAR = "zscale=transfer=linear:npl=100,format=gbrpf32le"
@@ -24,6 +25,44 @@ def is_hdr10(caps):
         and color.primaries == GstVideo.VideoColorPrimaries.BT2020
         and color.matrix == GstVideo.VideoColorMatrix.BT2020
     )
+
+
+def hdr_hardware_encoders(caps):
+    if not is_hdr10(caps):
+        return ()
+    fields = caps.get_structure(0)
+    if fields.has_field("mastering-display-info") or fields.has_field("content-light-level"):
+        # Preserve these source values in SEI using the software encoder.
+        return ()
+
+    registry = Gst.Registry.get()
+    va_encoders = sorted(
+        feature.get_name() for feature in registry.get_feature_list_by_plugin("va")
+        if isinstance(feature, Gst.ElementFactory)
+        and feature.get_name().endswith(("h265enc", "h265lpenc"))
+    )
+    raw = caps.copy()
+    raw.set_value("format", "P010_10LE")
+    encoded_caps = "video/x-h265,profile=main-10,alignment=au"
+    for field in ("width", "height"):
+        has_size, size = fields.get_int(field)
+        if has_size:
+            encoded_caps += f",{field}=(int){size}"
+    has_rate, rate_n, rate_d = fields.get_fraction("framerate")
+    if has_rate:
+        encoded_caps += f",framerate=(fraction){rate_n}/{rate_d}"
+    encoded = Gst.Caps.from_string(encoded_caps)
+    candidates = []
+    for name in ("nvh265enc", *va_encoders):
+        factory = Gst.ElementFactory.find(name)
+        if factory and factory.can_sink_any_caps(raw) and factory.can_src_any_caps(encoded):
+            candidates.append(name)
+    return tuple(candidates)
+
+
+def hdr_colorimetry(caps):
+    info = GstVideo.VideoInfo.new_from_caps(caps)
+    return info.colorimetry.to_string()
 
 
 def encoder_options(caps, quality):

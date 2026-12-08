@@ -3,7 +3,7 @@
 
 from pathlib import Path
 import json
-from threading import Lock, Thread
+from threading import Event, Lock, Thread
 import time
 import uuid
 
@@ -13,7 +13,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Gst", "1.0")
 from gi.repository import Gio, GLib, Gst, Gtk, Pango
 
-from hdr import encoder_options, is_hdr10
+from hdr import encoder_options, hdr_colorimetry, hdr_hardware_encoders, is_hdr10
 from recordings import show_recordings
 from snapshot import save_snapshot
 from workspace import CSS, build_workspace
@@ -178,6 +178,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.hdr_input = False
         self.hdr_relay = False
         self.record_relay = None
+        self.record_hardware = self.record_backend = None
         self.tonemapped_preview = None
         self.tonemapped_retry_after = 0.0
         self.retry_after = 0.0
@@ -270,6 +271,8 @@ class CaptureWindow(Gtk.ApplicationWindow):
         video_codec = "HEVC Main 10 · HDR10" if self.hdr_input or relay else "H.264 · SDR"
         audio_codec = "AAC" if relay else AUDIO_CODECS[self.container]
         quality = "Source quality" if relay else QUALITY[self.quality][0]
+        if self.record_backend:
+            quality += f" · {self.record_backend}"
         self.record_profile.set_label(
             f"{FORMATS[self.container]} · {audio_codec}\n{video_codec}\n{quality}"
         )
@@ -365,8 +368,9 @@ class CaptureWindow(Gtk.ApplicationWindow):
         area.set_text("\n".join(info))
         dialog.present()
 
-    def new_capture_path(self, prefix, extension):
-        return self.folder / f"{prefix}-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}.{extension}"
+    def new_capture_path(self, prefix, extension, folder=None):
+        output = self.folder if folder is None else folder
+        return output / f"{prefix}-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}.{extension}"
 
     def take_snapshot(self, _button):
         if not self.preview or not self.snapshot.get_sensitive() or self.snapshot_busy:
@@ -741,20 +745,62 @@ class CaptureWindow(Gtk.ApplicationWindow):
             if not caps:
                 raise RuntimeError("Wait until the preview receives video.")
             destination = self.new_capture_path("Capture", self.container)
-            partial = destination.with_suffix(f".{self.container}.partial")
-            muxer = "mp4mux" if self.container == "mp4" else "matroskamux"
-            relay = is_hdr10(caps) and HDR_RELAY_READY.is_file()
-            relay_keyframe_time = None
-            if relay:
-                pipeline, relay_keyframe_time = hdr_relay_pipeline(muxer)
-                source, audio, origin = None, None, 0
+            quantizer = QUALITY[self.quality][1]
+            if is_hdr10(caps) and HDR_RELAY_READY.is_file():
+                self.begin_recording(caps, destination, quantizer, relay=True)
             else:
-                pipeline, source, audio, origin = self.raw_recording_pipeline(caps, muxer)
-            pipeline.get_by_name("file").set_property("location", str(partial))
-            self.watch(pipeline)
+                self.start_raw_recording(caps, destination, quantizer, hdr_hardware_encoders(caps))
         except (GLib.Error, RuntimeError) as err:
             self.note.set_label(f"Recording could not start. {err}")
-            return
+
+    def start_raw_recording(self, caps, destination, quantizer, encoders):
+        for index, encoder in enumerate(encoders):
+            try:
+                self.begin_recording(caps, destination, quantizer, hardware=encoder, remaining=encoders[index + 1:])
+                return
+            except (GLib.Error, RuntimeError) as err:
+                GLib.log_default_handler(
+                    "OpenCapture", GLib.LogLevelFlags.LEVEL_WARNING, f"Could not start {encoder}. {err}", None
+                )
+                destination = self.new_capture_path("Capture", destination.suffix[1:], destination.parent)
+        self.begin_recording(caps, destination, quantizer)
+
+    def begin_recording(self, caps, destination, quantizer, *, relay=False, hardware=None, remaining=()):
+        container = destination.suffix[1:]
+        partial = destination.with_suffix(f".{container}.partial")
+        muxer = "mp4mux" if container == "mp4" else "matroskamux"
+        relay_keyframe_time = None
+        backend = None
+        hardware_state = None
+        if relay:
+            pipeline, relay_keyframe_time = hdr_relay_pipeline(muxer)
+            source, audio, origin = None, None, 0
+        else:
+            pipeline, source, audio, origin = self.raw_recording_pipeline(caps, muxer, container, quantizer, hardware)
+            if hardware:
+                backend = "NVIDIA NVENC" if hardware == "nvh265enc" else "VA-API"
+                output_started = Event()
+                hardware_state = (remaining, quantizer, output_started)
+
+                def first_video(_pad, _info):
+                    output_started.set()
+                    return Gst.PadProbeReturn.REMOVE
+
+                pipeline.get_by_name("record_video").get_static_pad("src").add_probe(
+                    Gst.PadProbeType.BUFFER, first_video
+                )
+            elif is_hdr10(caps):
+                backend = "CPU x265"
+        pipeline.get_by_name("file").set_property("location", str(partial))
+        try:
+            self.watch(pipeline)
+        except RuntimeError:
+            try:
+                if partial.stat().st_size == 0:
+                    partial.unlink()
+            except OSError:
+                pass
+            raise
         self.destination, self.recording = destination, pipeline
         self.record_partial = partial
         self.record_started = None if relay else time.monotonic()
@@ -762,39 +808,59 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.record_input = source
         self.record_audio = audio
         self.record_relay = relay_keyframe_time
+        self.record_backend = backend
+        self.record_hardware = hardware_state
         suffix = " · Source quality" if relay else ""
         if not relay and not audio:
             suffix = " (video only)"
+        if backend:
+            suffix += f" · {backend}"
         self.note.set_label(f"Recording {destination.name}{suffix}")
         self.record.set_label("Stop recording")
         self.record.add_css_class("active")
         self.sync_preferences()
         self.update_record_stats(time.monotonic())
 
-    def raw_recording_pipeline(self, caps, muxer):
+    def raw_recording_pipeline(self, caps, muxer, container, quantizer, hardware):
         audio_frames = self.preview.get_by_name("audio_frames")
         audio_caps = None
         if audio_frames and time.monotonic() - self.last_audio < 1:
             audio_caps = audio_frames.get_static_pad("sink").get_current_caps()
         audio_encoder = (
             "avenc_aac perfect-timestamp=true ! aacparse"
-            if self.container == "mp4" else "opusenc perfect-timestamp=true"
+            if container == "mp4" else "opusenc perfect-timestamp=true"
         )
-        quantizer = QUALITY[self.quality][1]
         hdr = is_hdr10(caps)
-        video_encoder = (
-            "video/x-raw,format=I420_10LE ! x265enc name=video_encoder speed-preset=ultrafast"
-            " tune=zerolatency ! video/x-h265,profile=main-10 ! h265parse"
-            if hdr else
-            "video/x-raw,format=I420 ! x264enc speed-preset=ultrafast tune=zerolatency"
-            f" pass=qual quantizer={quantizer} ! h264parse"
-        )
-        video_caps = " ! video/x-h265,stream-format=hvc1" if hdr and self.container == "mp4" else ""
+        if hardware:
+            color = hdr_colorimetry(caps)
+            options = (
+                "preset=p4 rc-mode=constqp bframes=0 zerolatency=true"
+                f" qp-const-i={quantizer} qp-const-p={quantizer}" if hardware == "nvh265enc" else
+                f"rate-control=cqp b-frames=0 qpi={quantizer} qpp={quantizer}"
+            )
+            video_encoder = (
+                f'video/x-raw,format=P010_10LE,colorimetry=(string){color} ! {hardware} {options}'
+                " ! video/x-h265,profile=main-10,alignment=au ! h265parse"
+            )
+            if hardware != "nvh265enc":
+                # VA-API may omit color description in the SPS. Write it into the file container.
+                video_encoder += f" ! capssetter caps=video/x-h265,colorimetry=(string){color}"
+        elif hdr:
+            video_encoder = (
+                "video/x-raw,format=I420_10LE ! x265enc name=video_encoder speed-preset=ultrafast"
+                " tune=zerolatency ! video/x-h265,profile=main-10 ! h265parse"
+            )
+        else:
+            video_encoder = (
+                "video/x-raw,format=I420 ! x264enc speed-preset=ultrafast tune=zerolatency"
+                f" pass=qual quantizer={quantizer} ! h264parse"
+            )
+        video_caps = " ! video/x-h265,stream-format=hvc1" if hdr and container == "mp4" else ""
         pipeline = Gst.parse_launch(
             "appsrc name=input is-live=true format=time max-buffers=8"
             " max-bytes=0 leaky-type=downstream"
             " ! videorate skip-to-first=true max-duplication-time=250000000 ! videoconvert"
-            f" ! {video_encoder}{video_caps} ! queue ! mux.video_0"
+            f" ! {video_encoder}{video_caps} ! queue name=record_video ! mux.video_0"
             f" {muxer} name=mux ! filesink name=file"
             + (" appsrc name=audio is-live=true format=time max-buffers=32"
                " max-bytes=0 leaky-type=downstream ! audiorate skip-to-first=true tolerance=1000000"
@@ -803,7 +869,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         )
         source = pipeline.get_by_name("input")
         source.set_property("caps", caps)
-        if hdr:
+        if hdr and not hardware:
             pipeline.get_by_name("video_encoder").set_property("option-string", encoder_options(caps, quantizer))
         audio = pipeline.get_by_name("audio")
         if audio:
@@ -812,6 +878,30 @@ class CaptureWindow(Gtk.ApplicationWindow):
         if origin == Gst.CLOCK_TIME_NONE:
             raise RuntimeError("Wait until the preview clock is running.")
         return pipeline, source, audio, origin
+
+    def retry_hardware_start(self, error):
+        if (not self.record_hardware or not self.record_input or not self.preview
+                or self.stop_pending or self.close_pending or self.control_pending):
+            return False
+        remaining, quantizer, output_started = self.record_hardware
+        if output_started.is_set():
+            return False
+        caps = self.record_input.get_property("caps")
+        live_caps = self.preview.get_by_name("frames").get_static_pad("sink").get_current_caps()
+        if not live_caps or not caps.is_equal(live_caps):
+            return False
+        destination = self.new_capture_path("Capture", self.destination.suffix[1:], self.destination.parent)
+        partial = self.record_partial
+        previous_backend = self.record_backend
+        self.finish_recording(error)
+        recovery = f" Partial file: {partial.name}" if partial.exists() else ""
+        try:
+            self.start_raw_recording(caps, destination, quantizer, remaining)
+        except (GLib.Error, RuntimeError) as err:
+            self.note.set_label(f"Recording could not start. {err}{recovery}")
+        else:
+            self.note.set_label(f"{self.note.get_label()}. {previous_backend} could not start.{recovery}")
+        return True
 
     def update_record_stats(self, now):
         if self.record_relay and self.record_started is None:
@@ -855,6 +945,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.recording = None
         no_keyframe = self.record_relay is not None and self.record_relay() is None
         self.record_relay = None
+        self.record_hardware = self.record_backend = None
         self.stop_pending = False
         self.record_started = None
         self.record.set_label("Record")
@@ -886,7 +977,8 @@ class CaptureWindow(Gtk.ApplicationWindow):
             error, debug = message.parse_error()
             GLib.log_default_handler("OpenCapture", GLib.LogLevelFlags.LEVEL_WARNING, debug or error.message, None)
             if pipeline == self.recording:
-                self.finish_recording(error.message)
+                if not self.retry_hardware_start(error.message):
+                    self.finish_recording(error.message)
             elif pipeline == self.monitor_pipeline:
                 self.stop_monitor()
                 self.note.set_label(f"Audio monitor stopped. {error.message}")

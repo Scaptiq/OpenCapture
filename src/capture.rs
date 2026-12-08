@@ -19,7 +19,7 @@ use std::os::raw::{c_int, c_uchar, c_void};
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -830,6 +830,14 @@ impl StreamHandle {
             )
             .map_err(|e| ElgatoError::UvcTransfer(format!("VS_COMMIT SET_CUR failed: {e}")))?;
 
+        let accepted_interval = u32::from_le_bytes([ctrl[4], ctrl[5], ctrl[6], ctrl[7]]);
+        if accepted_interval == 0 {
+            eprintln!("UVC frame interval: requested {interval_100ns} × 100 ns; probe returned no interval");
+        } else {
+            eprintln!(
+                "UVC frame interval (100 ns): requested {interval_100ns}, accepted {accepted_interval}"
+            );
+        }
         let frame_bytes = u32::from_le_bytes([ctrl[18], ctrl[19], ctrl[20], ctrl[21]]);
         let raw_payload = u32::from_le_bytes([ctrl[22], ctrl[23], ctrl[24], ctrl[25]]);
         // The 4K X sometimes reports dwMaxPayloadTransferSize=0 on subsequent
@@ -870,6 +878,8 @@ struct TransferContext {
     raw_bytes: u64,
     usb_errors: u64,
     timeouts: u64,
+    queue_full: u64,
+    queue_wait: Duration,
     first_data_at: Option<Instant>,
     active: usize,
     stop: bool,
@@ -890,8 +900,18 @@ extern "system" fn bulk_callback(xfer: *mut ffi::libusb_transfer) {
                 let mut buf = ctx.free_rx.try_recv().unwrap_or_else(|_| Vec::with_capacity(actual));
                 buf.clear();
                 buf.extend_from_slice(data);
-                if ctx.tx.send(PacketMsg::Chunk(buf)).is_err() {
-                    ctx.stop = true;
+                match ctx.tx.try_send(PacketMsg::Chunk(buf)) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(msg)) => {
+                        ctx.queue_full += 1;
+                        let wait_started = Instant::now();
+                        let disconnected = ctx.tx.send(msg).is_err();
+                        ctx.queue_wait += wait_started.elapsed();
+                        if disconnected {
+                            ctx.stop = true;
+                        }
+                    }
+                    Err(TrySendError::Disconnected(_)) => ctx.stop = true,
                 }
             }
         } else if status == ffi::constants::LIBUSB_TRANSFER_TIMED_OUT {
@@ -1009,7 +1029,25 @@ struct WorkerStats {
     frames_emitted: u64,
     frames_dropped: u64,
     uvc_errors: u64,
+    primary: OutputStats,
+    secondary: OutputStats,
     error: Option<io::Error>,
+}
+
+#[derive(Default)]
+struct OutputStats {
+    written: u64,
+    skipped: u64,
+    write_time: Duration,
+    longest_write: Duration,
+}
+
+impl OutputStats {
+    fn record_write_time(&mut self, started: Instant) {
+        let elapsed = started.elapsed();
+        self.write_time += elapsed;
+        self.longest_write = self.longest_write.max(elapsed);
+    }
 }
 
 /// Run high-throughput Bulk USB capture on the Elgato 4K X.
@@ -1120,6 +1158,8 @@ pub(crate) fn run_capture_with_preview(
         let mut assembler =
             UvcFrameAssembler::new(payload_bytes as usize, expected_bytes, require_soi);
         let mut io_err: Option<io::Error> = None;
+        let mut primary = OutputStats::default();
+        let mut secondary = OutputStats::default();
 
         while let Ok(msg) = rx.recv() {
             match msg {
@@ -1134,14 +1174,24 @@ pub(crate) fn run_capture_with_preview(
                     assembler.push_transfer(&buf, |frame| {
                         if io_err.is_none()
                             && let Some(writer) = raw_writer.as_mut()
-                            && let Err(err) = writer.write_all(frame)
                         {
-                            io_err = Some(err);
+                            let started = Instant::now();
+                            let result = writer.write_all(frame);
+                            primary.record_write_time(started);
+                            match result {
+                                Ok(()) => primary.written += 1,
+                                Err(err) => io_err = Some(err),
+                            }
                         }
                         if let Some(writer) = preview_writer.as_mut() {
-                            match writer.write(frame) {
-                                Ok(size) if size == frame.len() => {}
-                                Err(err) if matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
+                            let started = Instant::now();
+                            let result = writer.write(frame);
+                            secondary.record_write_time(started);
+                            match result {
+                                Ok(size) if size == frame.len() => secondary.written += 1,
+                                Err(err) if matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {
+                                    secondary.skipped += 1;
+                                }
                                 result if require_preview => {
                                     if io_err.is_none() {
                                         io_err = Some(result.err().unwrap_or_else(|| {
@@ -1173,6 +1223,8 @@ pub(crate) fn run_capture_with_preview(
             frames_emitted: assembler.frames_emitted,
             frames_dropped: assembler.frames_dropped,
             uvc_errors: assembler.uvc_errors,
+            primary,
+            secondary,
             error: io_err,
         }
     });
@@ -1183,6 +1235,8 @@ pub(crate) fn run_capture_with_preview(
         raw_bytes: 0,
         usb_errors: 0,
         timeouts: 0,
+        queue_full: 0,
+        queue_wait: Duration::ZERO,
         first_data_at: None,
         active: 0,
         stop: false,
@@ -1309,6 +1363,18 @@ pub(crate) fn run_capture_with_preview(
         stats.uvc_errors,
         transfer_ctx.usb_errors,
         transfer_ctx.timeouts,
+    );
+    eprintln!(
+        "Capture output: USB queue full {} times ({:.1} ms blocked); primary wrote {} frames ({:.1} ms total, {:.1} ms longest write); secondary wrote {} frames, skipped {} ({:.1} ms total, {:.1} ms longest write)",
+        transfer_ctx.queue_full,
+        transfer_ctx.queue_wait.as_secs_f64() * 1000.0,
+        stats.primary.written,
+        stats.primary.write_time.as_secs_f64() * 1000.0,
+        stats.primary.longest_write.as_secs_f64() * 1000.0,
+        stats.secondary.written,
+        stats.secondary.skipped,
+        stats.secondary.write_time.as_secs_f64() * 1000.0,
+        stats.secondary.longest_write.as_secs_f64() * 1000.0,
     );
 
     if let Some(err) = stats.error {
