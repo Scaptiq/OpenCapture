@@ -9,8 +9,15 @@
 //! `v4l2loopback`), `modules-load.d`, `/etc/elgato4k/capture.conf`, and a
 //! `systemd` service so capture is ready automatically on boot and hotplug.
 
+use std::fmt::Display;
 use std::fs;
 use std::io;
+#[cfg(target_os = "linux")]
+use std::os::linux::net::SocketAddrExt;
+#[cfg(target_os = "linux")]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(target_os = "linux")]
+use std::os::unix::net::{SocketAddr, UnixDatagram};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
@@ -19,7 +26,7 @@ use std::time::Duration;
 use rusb::Context;
 
 use crate::capture::{
-    CaptureFormat, CaptureOptions, CaptureOutput, DEFAULT_URB_COUNT, DEFAULT_URB_SIZE,
+    CaptureFormat, CaptureOptions, CaptureOutput, CaptureProgress, DEFAULT_URB_COUNT, DEFAULT_URB_SIZE,
     UvcVideoMode, find_4kx_video_stream, platform, run_capture_with_preview, select_mode,
 };
 use crate::device::ElgatoDevice;
@@ -432,6 +439,76 @@ fn load_config_with_overrides(
     Ok(cfg)
 }
 
+struct BridgeStatus {
+    #[cfg(target_os = "linux")]
+    socket: Option<UnixDatagram>,
+    #[cfg(target_os = "linux")]
+    previous: String,
+}
+
+impl BridgeStatus {
+    fn new() -> Self {
+        Self {
+            #[cfg(target_os = "linux")]
+            socket: Self::open_notification_socket(),
+            #[cfg(target_os = "linux")]
+            previous: String::new(),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_notification_socket() -> Option<UnixDatagram> {
+        let address = std::env::var_os("NOTIFY_SOCKET")?;
+        let destination = match address.as_bytes() {
+            [b'@', name @ ..] => SocketAddr::from_abstract_name(name),
+            [b'/', ..] => SocketAddr::from_pathname(Path::new(&address)),
+            _ => return None,
+        }
+        .ok()?;
+        let socket = UnixDatagram::unbound().ok()?;
+        socket.set_nonblocking(true).ok()?;
+        socket.connect_addr(&destination).ok()?;
+        Some(socket)
+    }
+
+    fn publish(&mut self, phase: &str, detail: impl Display) {
+        #[cfg(target_os = "linux")]
+        if let Some(socket) = &self.socket {
+            let detail = detail.to_string().replace(['\r', '\n'], " ");
+            let status = format!("STATUS={phase}: {detail}");
+            // Diagnostics must never delay the capture loop.
+            if status != self.previous && socket.send(status.as_bytes()).is_ok() {
+                self.previous = status;
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (phase, detail);
+    }
+
+    fn report_capture(&mut self, mode: &str, progress: CaptureProgress) {
+        if progress.output_fps > 0.0 {
+            self.publish(
+                "video",
+                format_args!(
+                    "{mode} · {:.1} fps written · {} frames written · {} dropped · {} UVC errors · {} USB errors",
+                    progress.output_fps, progress.output_frames, progress.dropped,
+                    progress.uvc_errors, progress.usb_errors,
+                ),
+            );
+        } else if progress.input_fps > 0.0 {
+            self.publish(
+                "output-wait",
+                format_args!("{mode} · No frames written to the loopback"),
+            );
+        } else {
+            self.publish(
+                "input-wait",
+                format_args!("{mode} · No complete video frames from the 4K X"),
+            );
+        }
+    }
+}
+
 /// Run the continuous plug-and-play USB-to-v4l2loopback capture loop.
 pub fn run_daemon(
     config_path: Option<&Path>,
@@ -441,7 +518,9 @@ pub fn run_daemon(
         return Err("--daemon is only supported on Linux".into());
     }
 
-    let cfg = load_config_with_overrides(config_path, overrides)?;
+    let mut status = BridgeStatus::new();
+    let cfg = load_config_with_overrides(config_path, overrides)
+        .inspect_err(|err| status.publish("config-error", err))?;
     let publish_hdr_obs = std::env::var("OPENCAPTURE_HDR_OBS").as_deref() == Ok("1")
         && cfg.v4l2_out.is_none();
     platform::install_signal_handlers();
@@ -450,13 +529,14 @@ pub fn run_daemon(
     let mut announced_v4l2_wait = false;
 
     while !platform::stop_requested() {
-        let usb_ctx = Context::new()?;
+        let usb_ctx = Context::new().inspect_err(|err| status.publish("usb-error", err))?;
         let info = match find_4kx_video_stream(&usb_ctx) {
             Ok(info) => {
                 announced_usb_wait = false;
                 info
             }
             Err(ElgatoError::DeviceNotFound) => {
+                status.publish("usb-wait", "Connect the Elgato 4K X over SuperSpeed USB.");
                 if !announced_usb_wait {
                     eprintln!("Waiting for Elgato 4K X USB device...");
                     announced_usb_wait = true;
@@ -465,6 +545,7 @@ pub fn run_daemon(
                 continue;
             }
             Err(err) => {
+                status.publish("usb-error", &err);
                 eprintln!("USB discovery error: {err}; retrying in 2s...");
                 sleep_interruptible(Duration::from_secs(2));
                 continue;
@@ -483,11 +564,13 @@ pub fn run_daemon(
         };
 
         let Some(v4l2_dev) = out_node else {
+            let expected = cfg.v4l2_out.as_deref().unwrap_or(DEFAULT_V4L2_NODE);
+            status.publish(
+                "loopback-wait",
+                format_args!("Video loopback {expected} is unavailable."),
+            );
             if !announced_v4l2_wait {
-                eprintln!(
-                    "Waiting for v4l2loopback device ({})...",
-                    cfg.v4l2_out.as_deref().unwrap_or(DEFAULT_V4L2_NODE)
-                );
+                eprintln!("Waiting for v4l2loopback device ({expected})...");
                 let _ = Command::new("modprobe").arg("v4l2loopback").status();
                 announced_v4l2_wait = true;
             }
@@ -510,6 +593,7 @@ pub fn run_daemon(
         ) {
             Ok(m) => m,
             Err(err) => {
+                status.publish("mode-error", &err);
                 eprintln!("Mode selection error: {err}; retrying in 2s...");
                 sleep_interruptible(Duration::from_secs(2));
                 continue;
@@ -526,6 +610,7 @@ pub fn run_daemon(
             // The desktop consumes the original recording signal. The separately
             // supervised conversion service consumes its own copy of the signal.
             let (Some(preview), Some(conversion)) = (preview.as_deref(), conversion_input.as_deref()) else {
+                status.publish("hdr-loopback-error", "The OpenCapture HDR loopback devices are missing.");
                 eprintln!("Waiting for the OpenCapture HDR loopback devices...");
                 sleep_interruptible(Duration::from_secs(2));
                 continue;
@@ -544,6 +629,7 @@ pub fn run_daemon(
                 }
             });
             if let Err(err) = probe {
+                status.publish("hdr-loopback-error", &err);
                 eprintln!("HDR10 loopback unavailable: {err}; retrying in 2s...");
                 sleep_interruptible(Duration::from_secs(2));
                 continue;
@@ -551,6 +637,7 @@ pub fn run_daemon(
             let result = ElgatoDevice::open_device(&info.device, DeviceModel::Elgato4KX, info.pid)
                 .and_then(|device| device.set_hdr_mapping(HdrToneMapping::Off));
             if let Err(err) = result {
+                status.publish("hdr-control-error", &err);
                 eprintln!("Could not disable 4K X tone mapping for HDR10 capture: {err}; retrying in 2s...");
                 sleep_interruptible(Duration::from_secs(2));
                 continue;
@@ -579,17 +666,22 @@ pub fn run_daemon(
             quiet: true,
         };
 
-        match run_capture_with_preview(&opts, preview, convert_hdr) {
+        let mode = format!("{format} {width}×{height} at {fps} fps selected");
+        status.publish("opening", &mode);
+        let mut report = |progress| status.report_capture(&mode, progress);
+        match run_capture_with_preview(&opts, preview, convert_hdr, Some(&mut report)) {
             Ok(()) => {
                 if platform::stop_requested() {
                     break;
                 }
+                status.publish("retrying", "The capture stream ended. The bridge will reconnect.");
                 eprintln!("Capture stream ended; waiting before restart...");
             }
             Err(err) => {
                 if platform::stop_requested() {
                     break;
                 }
+                status.publish("retrying", &err);
                 eprintln!("Capture bridge interrupted ({err}); retrying in 2s...");
             }
         }
@@ -841,6 +933,43 @@ pub fn uninstall_plug_and_play() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bridge_status_distinguishes_usb_frames_from_loopback_delivery() {
+        let (sender, receiver) = UnixDatagram::pair().unwrap();
+        receiver.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut status = BridgeStatus {
+            socket: Some(sender),
+            previous: String::new(),
+        };
+        let mode = "YU12 1920×1080 at 60 fps selected";
+        for (input_fps, output_fps, expected) in [
+            (0.0, 0.0, "input-wait"),
+            (60.0, 0.0, "output-wait"),
+            (60.0, 58.0, "video"),
+        ] {
+            status.report_capture(
+                mode,
+                CaptureProgress {
+                    input_fps,
+                    output_fps,
+                    output_frames: if output_fps > 0.0 { 58 } else { 0 },
+                    dropped: 2,
+                    uvc_errors: 1,
+                    usb_errors: 0,
+                },
+            );
+            let mut message = [0; 512];
+            let size = receiver.recv(&mut message).unwrap();
+            let message = std::str::from_utf8(&message[..size]).unwrap();
+            assert!(message.starts_with(&format!("STATUS={expected}: {mode}")));
+            if expected == "video" {
+                assert!(message.contains("58.0 fps written"));
+                assert!(message.contains("2 dropped"));
+            }
+        }
+    }
 
     fn mode(fmt: CaptureFormat, w: u16, h: u16, fps: &[u32]) -> UvcVideoMode {
         UvcVideoMode {

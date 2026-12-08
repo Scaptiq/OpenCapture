@@ -1050,15 +1050,25 @@ impl OutputStats {
     }
 }
 
+pub(crate) struct CaptureProgress {
+    pub input_fps: f64,
+    pub output_fps: f64,
+    pub output_frames: u64,
+    pub dropped: u64,
+    pub uvc_errors: u64,
+    pub usb_errors: u64,
+}
+
 /// Run high-throughput Bulk USB capture on the Elgato 4K X.
 pub fn run_capture(opts: &CaptureOptions) -> Result<(), Box<dyn std::error::Error>> {
-    run_capture_with_preview(opts, None, false)
+    run_capture_with_preview(opts, None, false, None)
 }
 
 pub(crate) fn run_capture_with_preview(
     opts: &CaptureOptions,
     preview: Option<&str>,
     require_preview: bool,
+    mut progress: Option<&mut dyn FnMut(CaptureProgress)>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if opts.urb_count == 0 || opts.urb_size < 16 * 1024 {
         return Err("URB count must be >= 1 and URB size >= 16384 bytes".into());
@@ -1145,11 +1155,13 @@ pub(crate) fn run_capture_with_preview(
     let emitted_shared = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let dropped_shared = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let uvc_err_shared = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let written_shared = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let worker_stop = std::sync::Arc::new(AtomicBool::new(false));
 
     let emitted_w = emitted_shared.clone();
     let dropped_w = dropped_shared.clone();
     let uvc_err_w = uvc_err_shared.clone();
+    let written_w = written_shared.clone();
     let stop_w = worker_stop.clone();
     let max_frames = opts.max_frames;
     let require_soi = opts.format == CaptureFormat::Mjpg;
@@ -1210,6 +1222,7 @@ pub(crate) fn run_capture_with_preview(
                     emitted_w.store(assembler.frames_emitted, Ordering::Relaxed);
                     dropped_w.store(assembler.frames_dropped, Ordering::Relaxed);
                     uvc_err_w.store(assembler.uvc_errors, Ordering::Relaxed);
+                    written_w.store(primary.written, Ordering::Relaxed);
                     if io_err.is_some()
                         || max_frames.is_some_and(|m| assembler.frames_emitted >= m)
                     {
@@ -1254,6 +1267,7 @@ pub(crate) fn run_capture_with_preview(
     let mut retried_config = false;
     let mut last_report = Instant::now();
     let mut last_frames = 0u64;
+    let mut last_written = 0u64;
     let mut last_bytes = 0u64;
     let mut progress_frames = 0;
     let mut last_progress = Instant::now();
@@ -1317,23 +1331,36 @@ pub(crate) fn run_capture_with_preview(
 
         let report_dt = last_report.elapsed().as_secs_f64();
         if report_dt >= 1.0 {
+            let fps = emitted.saturating_sub(last_frames) as f64 / report_dt;
+            let dropped = dropped_shared.load(Ordering::Relaxed);
+            let uvc_errors = uvc_err_shared.load(Ordering::Relaxed);
+            if let Some(report) = progress.as_mut() {
+                let written = written_shared.load(Ordering::Relaxed);
+                report(CaptureProgress {
+                    input_fps: fps,
+                    output_fps: written.saturating_sub(last_written) as f64 / report_dt,
+                    output_frames: written,
+                    dropped,
+                    uvc_errors,
+                    usb_errors: transfer_ctx.usb_errors,
+                });
+                last_written = written;
+            }
             if !opts.quiet {
-                let cur_frames = emitted_shared.load(Ordering::Relaxed);
                 let cur_bytes = transfer_ctx.raw_bytes;
-                let fps = (cur_frames - last_frames) as f64 / report_dt;
                 let mibs = ((cur_bytes - last_bytes) as f64 / (1024.0 * 1024.0)) / report_dt;
                 eprintln!(
                     "  {:.1} fps | {:.1} MiB/s | emitted={} dropped={} uvc_err={} usb_err={}",
                     fps,
                     mibs,
-                    cur_frames,
-                    dropped_shared.load(Ordering::Relaxed),
-                    uvc_err_shared.load(Ordering::Relaxed),
+                    emitted,
+                    dropped,
+                    uvc_errors,
                     transfer_ctx.usb_errors,
                 );
-                last_frames = cur_frames;
                 last_bytes = cur_bytes;
             }
+            last_frames = emitted;
             last_report = Instant::now();
         }
     }

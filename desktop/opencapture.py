@@ -25,6 +25,25 @@ SDR_PREVIEW_LABEL = "OpenCapture SDR Preview"
 HDR_PREVIEW_READY = Path("/run/opencapture-hdr-obs/preview-ready")
 HDR_RELAY_READY = Path(GLib.get_user_runtime_dir()) / "opencapture-vmnet" / "hdr-ready"
 HDR_RELAY_PORT = 24582
+BRIDGE_MESSAGES = {
+    "usb-wait": ("4K X not detected", "Connect the capture card to a SuperSpeed USB port."),
+    "usb-error": ("4K X connection failed", "Check the USB connection. The bridge will retry."),
+    "loopback-wait": (
+        "Waiting for the video device",
+        "Check the kernel headers and restart Linux after installing the package.",
+    ),
+    "mode-error": ("Capture mode unavailable", "Choose another preset in Device settings."),
+    "hdr-loopback-error": (
+        "HDR10 video device unavailable",
+        "Install the OpenCapture HDR loopback package and restart Linux, or select an SDR preset.",
+    ),
+    "hdr-control-error": ("Could not configure HDR10", "Check the USB connection. The bridge will retry."),
+    "opening": ("Opening the capture card", "Wait for the bridge to open the video stream."),
+    "input-wait": ("Waiting for video frames", "Check that the HDMI source is on and sending video."),
+    "output-wait": ("Preparing capture output", "Waiting for the bridge to publish video frames."),
+    "retrying": ("Capture interrupted", "The bridge will retry automatically. Open Diagnostics for details."),
+    "config-error": ("Bridge settings are invalid", "Open Diagnostics for details."),
+}
 QUALITY = {"compact": ("Compact", 28), "balanced": ("Balanced", 23), "high": ("High quality", 18)}
 FORMATS = {"mkv": "MKV", "mp4": "MP4"}
 AUDIO_CODECS = {"mkv": "Opus", "mp4": "AAC"}
@@ -182,6 +201,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.tonemapped_preview = None
         self.tonemapped_retry_after = 0.0
         self.retry_after = 0.0
+        self._preview_error = None
         self.bridge_state = {}
         self.bridge_check_after = 0.0
         self.bridge_check_pending = False
@@ -341,15 +361,21 @@ class CaptureWindow(Gtk.ApplicationWindow):
         dialog.select_folder(parent, None, selected)
 
     def show_diagnostics(self, _button):
-        dialog = Gtk.Window(title="Capture diagnostics", modal=True, transient_for=self)
+        dialog = Gtk.Window(title="Capture diagnostics", modal=True, transient_for=self, destroy_with_parent=True)
         dialog.set_default_size(650, 310)
-        area = Gtk.Label(xalign=0, yalign=0, wrap=True, selectable=True)
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         for side in ("top", "bottom", "start", "end"):
-            getattr(area, f"set_margin_{side}")(18)
-        dialog.set_child(area)
+            getattr(content, f"set_margin_{side}")(18)
+        dialog.set_child(content)
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
+        content.append(scroll)
+        area = Gtk.Label(xalign=0, yalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, selectable=True)
+        scroll.set_child(area)
         info = [
             f"Bridge service: {self.bridge_state.get('ActiveState', 'Unknown')}",
+            f"Service substate: {self.bridge_state.get('SubState') or 'Unknown'}",
             f"Service result: {self.bridge_state.get('Result', 'Unknown')}",
+            f"Bridge status: {self.bridge_state.get('StatusText') or 'Unavailable'}",
             f"Preview device: {bridge_device() or 'Unavailable'}",
             f"Video mode: {self.mode or 'Waiting for frames'}",
             f"Dynamic range: {'HDR10 capture' if self.hdr_input else 'SDR capture'}"
@@ -365,7 +391,18 @@ class CaptureWindow(Gtk.ApplicationWindow):
                 info.append("USB link: Speed unavailable")
         else:
             info.append("USB card: Not detected")
-        area.set_text("\n".join(info))
+        if self._preview_error:
+            info.append(f"Preview error: {self._preview_error}")
+        diagnostics = "\n".join(info)
+        area.set_text(diagnostics)
+        copy = Gtk.Button(label="Copy diagnostics", halign=Gtk.Align.END)
+
+        def copy_diagnostics(button):
+            dialog.get_clipboard().set(diagnostics)
+            button.set_label("Copied")
+
+        copy.connect("clicked", copy_diagnostics)
+        content.append(copy)
         dialog.present()
 
     def new_capture_path(self, prefix, extension, folder=None):
@@ -450,7 +487,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         try:
             process = Gio.Subprocess.new(
                 ["/usr/bin/systemctl", "show", "elgato4k-capture.service",
-                 "--property=LoadState,ActiveState,Result"],
+                 "--property=LoadState,ActiveState,SubState,Result,StatusText"],
                 Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE,
             )
         except GLib.Error:
@@ -467,18 +504,38 @@ class CaptureWindow(Gtk.ApplicationWindow):
 
         process.communicate_utf8_async(None, None, finished)
 
-    def waiting_for_video(self, device):
+    def waiting_for_video(self, device, readable):
         if self.control_pending:
             return "Updating capture settings", "Wait for the bridge to reconnect."
         if self.bridge_state.get("LoadState") == "not-found":
             return "Bridge service missing", "Install the OpenCapture system package."
         state = self.bridge_state.get("ActiveState")
+        substate = self.bridge_state.get("SubState", "")
+        phase, _, detail = self.bridge_state.get("StatusText", "").partition(":")
+        if phase == "config-error" and state in {"activating", "failed"}:
+            return BRIDGE_MESSAGES[phase]
+        if state == "activating" or substate.startswith("auto-restart"):
+            return "Bridge is starting", "Wait for the capture bridge to reconnect."
         if state in {"failed", "inactive"} or self.bridge_state.get("Result") not in {None, "success"}:
             return "Bridge service stopped", "Open Device settings to restart the bridge."
+        if phase == "video":
+            if not device:
+                return "Preview device unavailable", "The bridge has delivered frames. Check Diagnostics for the preview device."
+            if self._preview_error:
+                return "Preview unavailable", "The bridge has delivered frames. Open Diagnostics for the preview error."
+            return "Opening preview", "The bridge has delivered frames. Waiting for the preview to receive them."
+        if phase == "opening" and detail.strip():
+            return BRIDGE_MESSAGES[phase][0], detail.strip()
+        if phase in BRIDGE_MESSAGES:
+            return BRIDGE_MESSAGES[phase]
+        if not self.bridge_state and self.bridge_check_pending:
+            return "Checking the capture bridge…", ""
         if not device:
             return "Preview device unavailable", "Check the kernel headers and restart Linux after installing the package."
         if not usb_card():
             return "4K X not detected", "Connect the capture card to a SuperSpeed USB port."
+        if readable and self._preview_error:
+            return "Preview unavailable", "Open Diagnostics for the preview error."
         return "Waiting for video", "Check that the HDMI source is on and connected to the capture card."
 
     def show_device_settings(self, _button):
@@ -675,6 +732,8 @@ class CaptureWindow(Gtk.ApplicationWindow):
     def tick(self):
         device = bridge_device()
         readable = preview_can_read(device)
+        if not readable:
+            self._preview_error = None
         now = time.monotonic()
         relay_ready = HDR_RELAY_READY.is_file()
         if self.record_relay and not relay_ready:
@@ -693,11 +752,12 @@ class CaptureWindow(Gtk.ApplicationWindow):
             try:
                 self.start_preview(device)
             except (GLib.Error, RuntimeError) as err:
-                self.note.set_label(f"Preview unavailable. {err}")
+                self._preview_error = str(err)
                 self.retry_after = now + 5
         receiving = bool(self.preview and fps > 0)
         self.empty_preview.set_visible(not receiving)
         if receiving:
+            self._preview_error = None
             caps = self.preview.get_by_name("frames").get_static_pad("sink").get_current_caps()
             if caps:
                 mode = caps.get_structure(0)
@@ -715,7 +775,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
             preview_info = "\nTone-mapped SDR preview" if self.tonemapped_preview else ""
             self.signal_detail.set_label(f"{fps:.0f} fps received · {dynamic_range}{preview_info}")
         else:
-            status, hint = self.waiting_for_video(device)
+            status, hint = self.waiting_for_video(device, readable)
             self.status.set_label(status)
             self.signal_detail.set_label("")
             self.empty_title.set_label(status)
@@ -995,7 +1055,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
                 if self.recording and not self.record_relay:
                     self.stop_recording()
                 self.stop_preview()
-                self.note.set_label(f"Preview interrupted. {error.message}")
+                self._preview_error = error.message
                 self.retry_after = time.monotonic() + 5
         elif message.type == Gst.MessageType.EOS and pipeline == self.recording:
             self.finish_recording()

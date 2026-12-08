@@ -79,15 +79,16 @@ and any active OBS capture running.
 
 The supported desktop workflow must work without a terminal. The Linux package
 installs the bridge and its dependencies. The app shows whether the bridge is
-ready, waiting for the card, or needs attention. Users can inspect diagnostics,
-change supported settings, and recover from common errors in the app. When a
-system change requires administrator access, use the desktop authentication
-prompt. Keep ordinary preview and recording unprivileged.
+waiting for the card, opening a stream, delivering video, or retrying after an
+error. **Diagnostics** shows the bridge output rate and capture errors separately
+from the app's preview, and **Copy diagnostics** copies the current report.
+When a device setting requires administrator access, use the desktop
+authentication prompt. Keep ordinary preview and recording unprivileged.
 
 1. **Preview.** Detect the 4K X, show the negotiated USB speed and available modes, and display live video with an audio meter. Show received frame rate separately from the selected mode.
 2. **Record.** Show capture and encoder drop counts and validate sustained 1080p60 and 4K60 on native Linux.
 3. **Configure.** Bring the existing card controls into a device panel. Keep settings that interrupt capture, such as a USB mode change, behind a clear confirmation.
-4. **Expand.** Verify high frame rate and HDR modes independently, then add hardware encoding and packaging for more Linux distributions.
+4. **Expand.** Verify high frame rate, HDR, and hardware encoding on native systems, then package the app for more Linux distributions.
 
 The bridge service owns the physical video stream. It sends copies of the video
 to **Elgato 4K X (Bridge)** for OBS and **OpenCapture Preview** for the
