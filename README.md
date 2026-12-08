@@ -23,7 +23,7 @@ system bridge starts at boot so OBS can receive video with OpenCapture closed.
 | Preview | Live picture, HDMI audio meter, playback monitoring, fullscreen, and PNG snapshots |
 | Record | H.264 SDR or HEVC Main 10 HDR in MKV or MP4, with HDMI audio and a local recording library |
 | Configure | Select capture presets, HDMI range, EDID source, hardware tone mapping, or USB speed. Enable or disable the 4K X's custom EDID preset. |
-| Diagnose | See advertised USB modes, negotiated link speed, decoded input rate, and recording frame counts |
+| Diagnose | See advertised USB modes, negotiated link speed, and frame rates along the preview and recording paths |
 | Use OBS | Capture from the independent bridge in SDR or native HDR10 |
 
 Choose **30 fps** or **60 fps** under **Signal → Preview rate** for the local
@@ -145,10 +145,14 @@ The read briefly pauses an active bridge so the app can access the USB controls.
 
 Open **Diagnostics** and select **USB modes** to see which formats,
 resolutions, and frame rates the card currently advertises. **Capture** shows
-the decoded input rate. During recording, OpenCapture also shows the rate
-of encoded frames sent to the file muxer. Diagnostics reports when the
-recording feed queue filled up and how many frames were dropped or repeated
-farther along the recording path.
+the V4L2 buffers received before decoding, decoded frames, and frames accepted
+by the active preview sink. The preview sink rate is subject to the preview
+limit and measures the feed to GTK. The 4K X bridge also reports USB transfer
+rate, complete frames assembled, and writes to its primary loopback.
+
+During recording, OpenCapture shows the rate of encoded frames sent to the
+file muxer. Diagnostics reports when the recording feed queue filled up and
+how many frames were dropped or repeated farther along the recording path.
 
 If an interrupted recording leaves a partial file, select **Recover copy** in
 **Library** to save any playable video and audio as a separate recording. The

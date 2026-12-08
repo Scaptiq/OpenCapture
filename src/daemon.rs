@@ -579,26 +579,37 @@ impl BridgeStatus {
     }
 
     fn report_capture(&mut self, mode: &str, progress: CaptureProgress) {
-        if progress.output_fps > 0.0 {
-            self.publish(
-                "video",
-                format_args!(
-                    "{mode} · {:.1} fps written · {} frames written · {} dropped · {} UVC errors · {} USB errors",
-                    progress.output_fps, progress.output_frames, progress.dropped,
-                    progress.uvc_errors, progress.usb_errors,
-                ),
-            );
-        } else if progress.input_fps > 0.0 {
-            self.publish(
+        let (phase, detail) = if progress.output_fps > 0.0 {
+            ("video", "")
+        } else if progress.assembled_fps > 0.0 {
+            (
                 "output-wait",
-                format_args!("{mode} · No frames written to the loopback"),
-            );
+                " · No frames written to the loopback",
+            )
         } else {
-            self.publish(
+            (
                 "input-wait",
-                format_args!("{mode} · No complete video frames from the 4K X"),
-            );
-        }
+                " · No complete video frames from the 4K X",
+            )
+        };
+        self.publish(
+            phase,
+            format_args!(
+                "{mode}{detail} · {:.1} complete frames/s assembled · \
+                 {:.1} frames/s written to primary loopback · {} primary loopback writes · \
+                 {} assembly drops · {} UVC errors · {} USB errors · {:.1} MiB/s received over USB · \
+                 {} USB chunk queue full events ({:.1} ms blocked)",
+                progress.assembled_fps,
+                progress.output_fps,
+                progress.output_frames,
+                progress.assembly_drops,
+                progress.uvc_errors,
+                progress.usb_errors,
+                progress.usb_receive_mib_per_second,
+                progress.usb_queue_full,
+                progress.usb_queue_wait.as_secs_f64() * 1000.0,
+            ),
+        );
     }
 }
 
@@ -1188,31 +1199,38 @@ mod tests {
             socket: Some(sender),
             previous: String::new(),
         };
-        let mode = "YU12 1920×1080 at 60 fps selected";
-        for (input_fps, output_fps, expected) in [
-            (0.0, 0.0, "input-wait"),
-            (60.0, 0.0, "output-wait"),
-            (60.0, 58.0, "video"),
+        let mode = "YU12 1920×1080 at 60 fps selected · USB fallback at 5000 Mbps";
+        for (assembled_fps, output_fps, received_mibs, expected) in [
+            (0.0, 0.0, 0.0, "input-wait"),
+            (0.0, 0.0, 115.0, "input-wait"),
+            (60.0, 0.0, 188.0, "output-wait"),
+            (60.0, 58.0, 188.0, "video"),
         ] {
             status.report_capture(
                 mode,
                 CaptureProgress {
-                    input_fps,
+                    assembled_fps,
                     output_fps,
                     output_frames: if output_fps > 0.0 { 58 } else { 0 },
-                    dropped: 2,
+                    assembly_drops: 2,
                     uvc_errors: 1,
                     usb_errors: 0,
+                    usb_receive_mib_per_second: received_mibs,
+                    usb_queue_full: 3,
+                    usb_queue_wait: Duration::from_millis(12),
                 },
             );
             let mut message = [0; 512];
             let size = receiver.recv(&mut message).unwrap();
             let message = std::str::from_utf8(&message[..size]).unwrap();
             assert!(message.starts_with(&format!("STATUS={expected}: {mode}")));
-            if expected == "video" {
-                assert!(message.contains("58.0 fps written"));
-                assert!(message.contains("2 dropped"));
-            }
+            assert!(message.contains(&format!("{assembled_fps:.1} complete frames/s assembled")));
+            assert!(message.contains(&format!(
+                "{output_fps:.1} frames/s written to primary loopback"
+            )));
+            assert!(message.contains(&format!("{received_mibs:.1} MiB/s received over USB")));
+            assert!(message.contains("2 assembly drops"));
+            assert!(message.contains("3 USB chunk queue full events (12.0 ms blocked)"));
         }
     }
 

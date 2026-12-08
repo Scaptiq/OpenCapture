@@ -276,7 +276,7 @@ def obs_diagnostics(kernel, systemd_output, module_path):
         f"Capture bridge: {service_status(bridge_name)}",
         f"Capture bridge at boot: {boot}",
         f"Capture bridge unit: {bridge_name}",
-        f"OBS HDR10 plugin file: {'Installed' if OBS_HDR_PLUGIN.is_file() else 'Unavailable'}",
+        f"OBS SDR and HDR10 plugin file: {'Installed' if OBS_HDR_PLUGIN.is_file() else 'Unavailable'}",
         f"HDR to SDR service: {service_status(HDR_OBS_SERVICE)}",
     ]
     if services.get(HDR_OBS_SERVICE, {}).get("ActiveState") == "active":
@@ -432,9 +432,9 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.stop_pending = self.close_pending = False
         self.control_pending = False
         self.image_controls_window = self.image_controls_readback = None
-        self.frame_count = self.last_count = 0
+        self.capture_rate_sample = self.preview_rate_sample = None
+        self.input_buffers_per_sec = self.preview_fps = None
         self.received_fps = 0.0
-        self.last_sample = time.monotonic()
         self.last_video = self.last_audio = 0.0
         self.mode = ""
         self.hdr_input = False
@@ -684,7 +684,6 @@ class CaptureWindow(Gtk.ApplicationWindow):
             self.snapshot_finished(pending_snapshot, snapshot_error)
         self._preview_error = None
         self.retry_after = self.tonemapped_retry_after = self.audio_check_after = 0.0
-        self.last_count = self.frame_count
         self.record.set_sensitive(False)
         self.snapshot.set_sensitive(False)
 
@@ -874,6 +873,11 @@ class CaptureWindow(Gtk.ApplicationWindow):
 
     def diagnostics_summary(self):
         frame_rate = f"{self.received_fps:.1f} fps" if self.received_fps else "Waiting for frames"
+        input_rate = (
+            f"{self.input_buffers_per_sec:.1f} buffers/s" if self.input_buffers_per_sec is not None
+            else "Waiting for a sample"
+        )
+        preview_rate = f"{self.preview_fps:.1f} fps" if self.preview_fps is not None else "Waiting for a sample"
         bridge = self.using_bridge()
         selected = self.video_devices.get(self.capture_input_key)
         node = self.selected_video_node()
@@ -889,7 +893,9 @@ class CaptureWindow(Gtk.ApplicationWindow):
             f"Bridge status: {self.bridge_state.get('StatusText') or 'Unavailable'}",
             f"Configured capture preset: {configured_capture_preset(self.bridge_state)}",
             f"Video mode: {self.mode or 'Waiting for frames'}",
+            f"V4L2 input rate: {input_rate}",
             f"Decoded video rate: {frame_rate}",
+            f"Preview sink rate: {preview_rate}",
             f"Preview frame rate limit: {self.preview_rate} fps",
             f"Dynamic range: {'HDR10 capture' if self.hdr_input else 'SDR capture'}"
             if self.mode else "Dynamic range: Waiting for frames",
@@ -1365,11 +1371,6 @@ class CaptureWindow(Gtk.ApplicationWindow):
         pipeline.set_state(Gst.State.NULL)
         pipeline.get_bus().remove_signal_watch()
 
-    def preview_buffer(self, _pad, info):
-        if info.get_buffer() is not None:
-            self.frame_count += 1
-        return Gst.PadProbeReturn.OK
-
     def record_feed_overrun(self, _queue):
         if self.record_input is not None:
             self.record_feed_overruns += 1
@@ -1423,7 +1424,9 @@ class CaptureWindow(Gtk.ApplicationWindow):
         bridge = self.using_bridge()
         source = VIDEO_SOURCE if bridge else VIDEO_SOURCE + " ! capsfilter name=capture_caps"
         description = (
-            source + " ! queue ! decodebin ! video/x-raw ! tee name=video"
+            source + " ! identity name=input_counter signal-handoffs=false"
+            " ! queue ! decodebin ! video/x-raw"
+            " ! identity name=decoded_counter signal-handoffs=false ! tee name=video"
             " video. ! valve name=raw_screen drop-mode=forward-sticky-events"
             # Keep the source color space and bit depth for GTK's display color management.
             + DISPLAY_CHAIN.format(rate=self.preview_rate, format="")
@@ -1440,12 +1443,11 @@ class CaptureWindow(Gtk.ApplicationWindow):
         screen = pipeline.get_by_name("screen")
         pipeline.get_by_name("frames").connect("new-sample", self.forward_frame, "record_input")
         pipeline.get_by_name("record_feed").connect("overrun", self.record_feed_overrun)
-        pipeline.get_by_name("video").get_static_pad("sink").add_probe(
-            Gst.PadProbeType.BUFFER, self.preview_buffer
-        )
+        started = time.monotonic()
         self.watch(pipeline)
         self.picture.set_paintable(screen.get_property("paintable"))
         self.preview = pipeline
+        self.capture_rate_sample = (started, 0, 0)
         self.device = device
         self.last_video = time.monotonic()
         self.audio_check_after = 0.0
@@ -1542,6 +1544,9 @@ class CaptureWindow(Gtk.ApplicationWindow):
             self.preview = None
         self.device = None
         self.mode = ""
+        self.capture_rate_sample = self.preview_rate_sample = None
+        self.input_buffers_per_sec = self.preview_fps = None
+        self.received_fps = 0.0
         self.image_controls_readback = None
         self.hdr_input = False
         self.hdr_relay = False
@@ -1584,6 +1589,38 @@ class CaptureWindow(Gtk.ApplicationWindow):
         return (self.capture_mode_target is not None and self.capture_modes is None
                 and self.capture_mode_probe_error is None and now < self.capture_mode_wait_until)
 
+    def sample_capture_rate(self, now):
+        if not self.preview or self.capture_rate_sample is None:
+            return 0.0
+        incoming, decoded = (
+            self.preview.get_by_name(name).get_property("stats").get_value("num-buffers")
+            for name in ("input_counter", "decoded_counter")
+        )
+        then, previous_input, previous_decoded = self.capture_rate_sample
+        elapsed = now - then
+        self.capture_rate_sample = (now, incoming, decoded)
+        if elapsed <= 0 or incoming < previous_input or decoded < previous_decoded:
+            self.input_buffers_per_sec = None
+            return 0.0
+        self.input_buffers_per_sec = (incoming - previous_input) / elapsed
+        return (decoded - previous_decoded) / elapsed
+
+    def sample_preview_rate(self):
+        pipeline = self.tonemapped_preview or self.preview
+        self.preview_fps = None
+        if pipeline is None:
+            self.preview_rate_sample = None
+            return
+        sink = pipeline.get_by_name("screen")
+        rendered = sink.get_property("stats").get_value("rendered")
+        now = time.monotonic()
+        previous = self.preview_rate_sample
+        self.preview_rate_sample = (sink, now, rendered)
+        if previous is not None:
+            prior_sink, then, count = previous
+            if prior_sink == sink and now > then and rendered >= count:
+                self.preview_fps = (rendered - count) / (now - then)
+
     def tick(self):
         bridge = self.using_bridge()
         device = self.selected_video_node()
@@ -1596,8 +1633,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         if self.record_relay and not relay_ready:
             self.stop_recording()
         self.refresh_bridge_state(now)
-        fps = (self.frame_count - self.last_count) / (now - self.last_sample)
-        self.last_sample, self.last_count = now, self.frame_count
+        fps = self.sample_capture_rate(now)
         if fps > 0:
             self.last_video = now
         if self.preview and (not readable or device != self.device or now - self.last_video > 5):
@@ -1652,6 +1688,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
             self.signal_detail.set_label("")
             self.empty_title.set_label(status)
             self.hint.set_label(hint)
+        self.sample_preview_rate()
         self.refresh_audio(now)
         live_audio = bool(self.audio_capture and now - self.last_audio <= 1.5)
         if live_audio and self.audio_error:

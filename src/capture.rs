@@ -1142,12 +1142,15 @@ impl OutputStats {
 }
 
 pub(crate) struct CaptureProgress {
-    pub input_fps: f64,
+    pub assembled_fps: f64,
     pub output_fps: f64,
     pub output_frames: u64,
-    pub dropped: u64,
+    pub assembly_drops: u64,
     pub uvc_errors: u64,
     pub usb_errors: u64,
+    pub usb_receive_mib_per_second: f64,
+    pub usb_queue_full: u64,
+    pub usb_queue_wait: Duration,
 }
 
 pub(crate) struct CaptureMirror {
@@ -1288,7 +1291,11 @@ pub(crate) fn run_capture_with_outputs(
                     );
                 }
                 PacketMsg::Chunk(buf) => {
+                    let mut assembled = assembler.frames_emitted;
                     assembler.push_transfer(&buf, |frame| {
+                        // Publish assembly before writing, which can block on the primary output.
+                        assembled += 1;
+                        emitted_w.store(assembled, Ordering::Relaxed);
                         if io_err.is_none()
                             && let Some(writer) = raw_writer.as_mut()
                         {
@@ -1296,7 +1303,10 @@ pub(crate) fn run_capture_with_outputs(
                             let result = writer.write_all(frame);
                             primary.record_write_time(started);
                             match result {
-                                Ok(()) => primary.written += 1,
+                                Ok(()) => {
+                                    primary.written += 1;
+                                    written_w.store(primary.written, Ordering::Relaxed);
+                                }
                                 Err(err) => io_err = Some(err),
                             }
                         }
@@ -1336,7 +1346,6 @@ pub(crate) fn run_capture_with_outputs(
                     emitted_w.store(assembler.frames_emitted, Ordering::Relaxed);
                     dropped_w.store(assembler.frames_dropped, Ordering::Relaxed);
                     uvc_err_w.store(assembler.uvc_errors, Ordering::Relaxed);
-                    written_w.store(primary.written, Ordering::Relaxed);
                     if io_err.is_some()
                         || max_frames.is_some_and(|m| assembler.frames_emitted >= m)
                     {
@@ -1452,23 +1461,25 @@ pub(crate) fn run_capture_with_outputs(
         if report_dt >= 1.0 {
             let ctx = transfer_ctx.borrow();
             let fps = emitted.saturating_sub(last_frames) as f64 / report_dt;
+            let mibs = ctx.raw_bytes.saturating_sub(last_bytes) as f64 / (1024.0 * 1024.0) / report_dt;
             let dropped = dropped_shared.load(Ordering::Relaxed);
             let uvc_errors = uvc_err_shared.load(Ordering::Relaxed);
             if let Some(report) = progress.as_mut() {
                 let written = written_shared.load(Ordering::Relaxed);
                 report(CaptureProgress {
-                    input_fps: fps,
+                    assembled_fps: fps,
                     output_fps: written.saturating_sub(last_written) as f64 / report_dt,
                     output_frames: written,
-                    dropped,
+                    assembly_drops: dropped,
                     uvc_errors,
                     usb_errors: ctx.usb_errors,
+                    usb_receive_mib_per_second: mibs,
+                    usb_queue_full: ctx.queue_full,
+                    usb_queue_wait: ctx.queue_wait,
                 });
                 last_written = written;
             }
             if !opts.quiet {
-                let cur_bytes = ctx.raw_bytes;
-                let mibs = ((cur_bytes - last_bytes) as f64 / (1024.0 * 1024.0)) / report_dt;
                 eprintln!(
                     "  {:.1} fps | {:.1} MiB/s | emitted={} dropped={} uvc_err={} usb_err={}",
                     fps,
@@ -1478,8 +1489,8 @@ pub(crate) fn run_capture_with_outputs(
                     uvc_errors,
                     ctx.usb_errors,
                 );
-                last_bytes = cur_bytes;
             }
+            last_bytes = ctx.raw_bytes;
             last_frames = emitted;
             last_report = Instant::now();
         }
