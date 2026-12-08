@@ -116,6 +116,7 @@ def input_selector(title, *, wrap=False):
     group = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
     caption = Gtk.Label(label=title, use_underline=True, xalign=0)
     dropdown = Gtk.DropDown.new_from_strings([])
+    dropdown.set_expression(Gtk.PropertyExpression.new(Gtk.StringObject, None, "string"))
     dropdown.set_hexpand(True)
     dropdown.set_enable_search(True)
     caption.set_mnemonic_widget(dropdown)
