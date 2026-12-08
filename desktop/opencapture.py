@@ -48,6 +48,17 @@ def bridge_device():
     return None
 
 
+def preview_can_read(device):
+    if not device:
+        return False
+    try:
+        state = Path("/sys/class/video4linux") / Path(device).name / "state"
+        return state.read_text().strip() != "output"
+    except OSError:
+        # Older loopback modules may not expose this attribute.
+        return True
+
+
 def usb_card():
     for node in Path("/sys/bus/usb/devices").glob("*"):
         try:
@@ -362,8 +373,8 @@ class CaptureWindow(Gtk.ApplicationWindow):
         pipeline.get_by_name("video").get_static_pad("sink").add_probe(
             Gst.PadProbeType.BUFFER, self.preview_buffer
         )
-        self.picture.set_paintable(screen.get_property("paintable"))
         self.watch(pipeline)
+        self.picture.set_paintable(screen.get_property("paintable"))
         self.preview = pipeline
         self.device = device
         self.last_video = time.monotonic()
@@ -379,18 +390,19 @@ class CaptureWindow(Gtk.ApplicationWindow):
 
     def tick(self):
         device = bridge_device()
+        readable = preview_can_read(device)
         now = time.monotonic()
         self.refresh_bridge_state(now)
         fps = (self.frame_count - self.last_count) / (now - self.last_sample)
         self.last_sample, self.last_count = now, self.frame_count
         if fps > 0:
             self.last_video = now
-        if self.preview and (device != self.device or now - self.last_video > 5):
+        if self.preview and (not readable or device != self.device or now - self.last_video > 5):
             if self.recording:
                 self.stop_recording()
             self.stop_preview()
             self.retry_after = now + 2
-        if not self.preview and device and now >= self.retry_after:
+        if not self.preview and readable and now >= self.retry_after:
             try:
                 self.start_preview(device)
             except (GLib.Error, RuntimeError) as err:
