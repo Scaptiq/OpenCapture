@@ -17,7 +17,7 @@ gi.require_version("Gst", "1.0")
 from gi.repository import Gio, GLib, Gst, Gtk, Pango
 
 from hdr import (
-    configure_va_encoder, encoder_options, hardware_video_format, hdr_colorimetry, is_hdr10,
+    configure_va_encoder, encoder_options, hardware_video_format, has_hdr_metadata, hdr_colorimetry, is_hdr10,
     recording_hardware_encoders,
 )
 from recordings import show_recordings
@@ -59,6 +59,7 @@ BRIDGE_MESSAGES = {
 QUALITY = {"compact": ("Compact", 28), "balanced": ("Balanced", 23), "high": ("High quality", 18)}
 FORMATS = {"mkv": "MKV", "mp4": "MP4"}
 AUDIO_CODECS = {"mkv": "Opus", "mp4": "AAC"}
+ENCODERS = {"auto": "Automatic", "cpu": "CPU", "va": "VA-API (AMD and Intel)", "nv": "NVIDIA NVENC"}
 HARDWARE_START_TIMEOUT_SECONDS = 5
 CAPTURE_PRESETS = {
     "auto": "Automatic",
@@ -333,6 +334,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.folder = Path(videos) if videos and Path(videos).is_dir() else Path.home()
         self.settings_path = Path(GLib.get_user_config_dir()) / "opencapture" / "settings.json"
         self.container, self.quality, self.listen_level = "mkv", "balanced", 70
+        self.encoder = "auto"
         self.load_preferences()
 
         css = Gtk.CssProvider()
@@ -383,6 +385,9 @@ class CaptureWindow(Gtk.ApplicationWindow):
                 self.container = container
             if isinstance(quality, str) and quality in QUALITY:
                 self.quality = quality
+            encoder = data.get("encoder")
+            if isinstance(encoder, str) and encoder in ENCODERS:
+                self.encoder = encoder
         except (OSError, ValueError):
             pass
 
@@ -393,6 +398,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
             path.parent.mkdir(parents=True, exist_ok=True)
             temporary.write_text(json.dumps({
                 "folder": str(self.folder), "container": self.container, "quality": self.quality,
+                "encoder": self.encoder,
             }), encoding="utf-8")
             temporary.replace(path)
         except OSError as err:
@@ -409,6 +415,8 @@ class CaptureWindow(Gtk.ApplicationWindow):
         quality = "Source quality" if relay else QUALITY[self.quality][0]
         if self.record_backend:
             quality += f" · {self.record_backend}"
+        elif not relay and self.encoder != "auto":
+            quality += f"\n{ENCODERS[self.encoder]}"
         self.record_profile.set_label(
             f"{FORMATS[self.container]} · {audio_codec}\n{video_codec}\n{quality}"
         )
@@ -427,11 +435,12 @@ class CaptureWindow(Gtk.ApplicationWindow):
             ("File format", FORMATS, self.container, lambda key: setattr(self, "container", key)),
             ("Video quality", {k: QUALITY[k][0] for k in QUALITY}, self.quality,
              lambda key: setattr(self, "quality", key)),
+            ("Video encoder", ENCODERS, self.encoder, lambda key: setattr(self, "encoder", key)),
         ):
             content.append(Gtk.Label(label=label, xalign=0))
             select = Gtk.DropDown.new_from_strings(list(choices.values()))
             select.update_property([Gtk.AccessibleProperty.LABEL], [label])
-            if relay and label == "Video quality":
+            if (relay and label != "File format") or (self.recording and label == "Video encoder"):
                 select.set_sensitive(False)
             keys = list(choices)
             select.set_selected(keys.index(current))
@@ -447,7 +456,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
             content.append(select)
         details = Gtk.Label(
             label=("The network HDR source sets the recording quality and supplies HEVC video and AAC audio."
-                   if relay else "HDR10 signals use 10-bit HEVC. SDR signals use H.264."),
+                   if relay else "Automatic can fall back to CPU. HDR10 uses 10-bit HEVC and SDR uses H.264."),
             wrap=True, xalign=0,
         )
         content.append(details)
@@ -491,6 +500,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
             if self.mode else "Dynamic range: Waiting for frames",
             f"HDMI audio: {self.audio or 'Unavailable'}",
             f"Recording folder: {self.folder}",
+            f"Recording encoder preference: {ENCODERS[self.encoder]}",
         ]
         if self.record_backend:
             info.append(f"Recording encoder: {self.record_backend}")
@@ -1128,21 +1138,39 @@ class CaptureWindow(Gtk.ApplicationWindow):
             if is_hdr10(caps) and HDR_RELAY_READY.is_file():
                 self.begin_recording(caps, destination, quantizer, relay=True)
             else:
-                self.start_raw_recording(caps, destination, quantizer, recording_hardware_encoders(caps))
+                self.start_raw_recording(caps, destination, quantizer, self.recording_encoders(caps))
         except (GLib.Error, RuntimeError) as err:
             self.note.set_label(f"Recording could not start. {err}")
 
+    def recording_encoders(self, caps):
+        if self.encoder == "cpu":
+            return (None,)
+        detected = recording_hardware_encoders(caps)
+        if self.encoder == "auto":
+            return (*detected, None)
+        compatible = tuple(name for name in detected if name.startswith(self.encoder))
+        if compatible:
+            return compatible
+        if caps.is_fixed() and has_hdr_metadata(caps.get_structure(0)):
+            raise RuntimeError("Choose Automatic or CPU to preserve this signal's HDR metadata.")
+        raise RuntimeError(f"{ENCODERS[self.encoder]} is unavailable for this source. Choose Automatic or CPU.")
+
     def start_raw_recording(self, caps, destination, quantizer, encoders):
         for index, encoder in enumerate(encoders):
+            remaining = encoders[index + 1:]
             try:
-                self.begin_recording(caps, destination, quantizer, hardware=encoder, remaining=encoders[index + 1:])
+                self.begin_recording(caps, destination, quantizer, hardware=encoder, remaining=remaining)
                 return
             except (GLib.Error, RuntimeError) as err:
+                if not remaining:
+                    if encoder:
+                        family = "nv" if encoder.startswith("nv") else "va"
+                        raise RuntimeError(f"{ENCODERS[family]} could not start. {err}") from err
+                    raise
                 GLib.log_default_handler(
                     "OpenCapture", GLib.LogLevelFlags.LEVEL_WARNING, f"Could not start {encoder}. {err}", None
                 )
                 destination = self.new_capture_path("Capture", destination.suffix[1:], destination.parent)
-        self.begin_recording(caps, destination, quantizer)
 
     def begin_recording(self, caps, destination, quantizer, *, relay=False, hardware=None, remaining=()):
         container = destination.suffix[1:]
@@ -1290,7 +1318,9 @@ class CaptureWindow(Gtk.ApplicationWindow):
             if not output_started.is_set():
                 if not self.received_fps:
                     return GLib.SOURCE_CONTINUE
-                self.retry_hardware_start("No encoded video arrived.")
+                error = "No encoded video arrived."
+                if not self.retry_hardware_start(error):
+                    self.finish_recording(f"{self.record_backend} could not start. {error}")
         return GLib.SOURCE_REMOVE
 
     def retry_hardware_start(self, error):
@@ -1298,7 +1328,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
                 or self.stop_pending or self.close_pending or self.control_pending):
             return False
         remaining, quantizer, output_started = self.record_hardware
-        if output_started.is_set():
+        if output_started.is_set() or not remaining:
             return False
         caps = self.record_input.get_property("caps")
         live_caps = self.preview.get_by_name("frames").get_static_pad("sink").get_current_caps()

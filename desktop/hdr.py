@@ -48,13 +48,17 @@ def configure_va_encoder(encoder, quality):
         encoder.set_property("rate-control", modes["icq"])
 
 
+def has_hdr_metadata(fields):
+    return fields.has_field("mastering-display-info") or fields.has_field("content-light-level")
+
+
 def recording_hardware_encoders(caps):
     if not caps or not caps.is_fixed():
         return ()
     fields = caps.get_structure(0)
     if fields.get_name() != "video/x-raw":
         return ()
-    if fields.has_field("mastering-display-info") or fields.has_field("content-light-level"):
+    if has_hdr_metadata(fields):
         # Leave static HDR metadata to the software recording path.
         return ()
 

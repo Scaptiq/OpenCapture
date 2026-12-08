@@ -24,11 +24,12 @@ The system bridge starts at boot so OBS can receive video with OpenCapture close
 | Diagnose | See advertised USB modes, negotiated link speed, decoded input rate, and recording frame counts |
 | Use OBS | Capture from the independent **Elgato 4K X (Bridge)** V4L2 source |
 
-Hardware encoding uses Mesa VA-API on supported AMD GPUs or NVENC on supported
-NVIDIA GPUs. If the hardware encoder fails to start or stalls before its first
-frame, OpenCapture can retry using x264 for SDR or x265 for HDR10. The recording
-panel shows the current encoder during capture. If the CPU cannot keep up with
-4K HDR10, the recording keeps the source timestamps and can have a variable frame rate.
+Choose **Video encoder** in **Recording settings**. **Automatic** tries compatible
+GPU encoders and can fall back to the CPU before the first frame. You can also
+choose **VA-API (AMD and Intel)**, **NVIDIA NVENC**, or **CPU**. A selected GPU
+encoder requires support for the current capture mode. The recording panel shows
+the encoder in use during capture. If the CPU cannot keep up with 4K HDR10, the
+recording keeps the source timestamps and can have a variable frame rate.
 
 ## Install on Arch or CachyOS
 
