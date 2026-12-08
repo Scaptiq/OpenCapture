@@ -3,6 +3,7 @@
 
 from pathlib import Path
 import json
+import re
 from threading import Event, Lock, Thread
 import time
 import uuid
@@ -21,6 +22,9 @@ from workspace import CSS, build_workspace
 Gst.init(None)
 
 BRIDGE_LABEL = "OpenCapture Preview"
+BRIDGE_UNIT = "/usr/lib/systemd/system/elgato4k-capture.service"
+BRIDGE_MODE = Path("/etc/opencapture/bridge-mode.conf")
+LEGACY_CAPTURE_CONFIG = Path("/etc/elgato4k/capture.conf")
 SDR_PREVIEW_LABEL = "OpenCapture SDR Preview"
 HDR_PREVIEW_READY = Path("/run/opencapture-hdr-obs/preview-ready")
 HDR_RELAY_READY = Path(GLib.get_user_runtime_dir()) / "opencapture-vmnet" / "hdr-ready"
@@ -86,6 +90,56 @@ DISPLAY_CHAIN = (
     # Keep the scaled frames in system memory for virtual display drivers.
     " ! identity drop-allocation=true ! gtk4paintablesink name=screen sync=false async=false"
 )
+
+
+def configured_capture_preset(service, path=BRIDGE_MODE, legacy_path=LEGACY_CAPTURE_CONFIG):
+    fragment = service.get("FragmentPath")
+    if fragment != BRIDGE_UNIT or service.get("DropInPaths"):
+        return "Custom service" if fragment else "Unavailable"
+    try:
+        lines = [line.strip() for line in path.read_text().splitlines() if line.strip()]
+    except FileNotFoundError:
+        lines = []
+    except (OSError, UnicodeError):
+        return "Unavailable"
+    entries = [line for line in lines if not line.startswith(("#", ";"))]
+    key = "auto"
+    if entries:
+        if len(entries) != 1:
+            return "Custom arguments"
+        match = re.fullmatch(r'OPENCAPTURE_MODE="([^"]*)"', entries[0])
+        if not match:
+            return "Custom arguments"
+        args = match[1].split()
+        if args == ["--format", "p010"]:
+            key = "hdr-auto"
+        elif args:
+            mode = re.fullmatch(
+                r"--format (yu12|p010) --size (1280x720|1920x1080|2560x1440|3840x2160) --fps (30|60|120)",
+                " ".join(args),
+            )
+            if not mode:
+                return "Custom arguments"
+            color, size, fps = mode.groups()
+            key = ("hdr-" if color == "p010" else "") + size.split("x")[1] + "p" + fps
+    if key in {"auto", "hdr-auto"}:
+        try:
+            legacy = legacy_path.read_text().splitlines()
+        except FileNotFoundError:
+            legacy = []
+        except (OSError, UnicodeError):
+            return "Unavailable"
+        inherited = {"SIZE", "FPS"}
+        if key == "auto":
+            inherited.add("FORMAT")
+        for line in legacy:
+            field, _, value = line.partition("=")
+            if field.strip().upper() in inherited and value.strip().strip("\"'").strip().lower() != "auto":
+                return "Custom bridge configuration"
+    return next(
+        (label.split(" · ", 1)[1] for label, args in DEVICE_ACTIONS if args == ("capture-mode", key)),
+        "Custom arguments",
+    )
 
 
 def loopback_device(label):
@@ -209,6 +263,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.retry_after = 0.0
         self._preview_error = None
         self.bridge_state = {}
+        self.device_preset_label = None
         self.bridge_check_after = 0.0
         self.bridge_check_pending = False
         self.record_started = None
@@ -382,6 +437,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
             f"Service substate: {self.bridge_state.get('SubState') or 'Unknown'}",
             f"Service result: {self.bridge_state.get('Result', 'Unknown')}",
             f"Bridge status: {self.bridge_state.get('StatusText') or 'Unavailable'}",
+            f"Configured capture preset: {configured_capture_preset(self.bridge_state)}",
             f"Preview device: {bridge_device() or 'Unavailable'}",
             f"Video mode: {self.mode or 'Waiting for frames'}",
             f"Dynamic range: {'HDR10 capture' if self.hdr_input else 'SDR capture'}"
@@ -495,7 +551,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         try:
             process = Gio.Subprocess.new(
                 ["/usr/bin/systemctl", "show", "elgato4k-capture.service",
-                 "--property=LoadState,ActiveState,SubState,Result,StatusText"],
+                 "--property=LoadState,ActiveState,SubState,Result,StatusText,FragmentPath,DropInPaths"],
                 Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE,
             )
         except GLib.Error:
@@ -509,6 +565,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
                 self.bridge_state = dict(line.split("=", 1) for line in (stdout or "").splitlines() if "=" in line)
             except GLib.Error:
                 self.bridge_state = {}
+            self.update_device_preset_label()
 
         process.communicate_utf8_async(None, None, finished)
 
@@ -546,22 +603,37 @@ class CaptureWindow(Gtk.ApplicationWindow):
             return "Preview unavailable", "Open Diagnostics for the preview error."
         return "Waiting for video", "Check that the HDMI source is on and connected to the capture card."
 
+    def update_device_preset_label(self):
+        if self.device_preset_label is not None:
+            preset = configured_capture_preset(self.bridge_state)
+            self.device_preset_label.set_label(f"Configured capture preset\n{preset}")
+
     def show_device_settings(self, _button):
-        dialog = Gtk.Window(title="Device settings", modal=True, transient_for=self)
+        dialog = Gtk.Window(title="Device settings", modal=True, transient_for=self, destroy_with_parent=True)
         dialog.set_default_size(440, -1)
         content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
         for side in ("top", "bottom", "start", "end"):
             getattr(content, f"set_margin_{side}")(18)
         dialog.set_child(content)
+        self.device_preset_label = Gtk.Label(xalign=0, wrap=True)
+        content.append(self.device_preset_label)
+        self.update_device_preset_label()
+
+        def closed(_dialog):
+            self.device_preset_label = None
+            return False
+
+        dialog.connect("close-request", closed)
         warning = Gtk.Label(
             label="Applying a change interrupts capture in OpenCapture and OBS. End any recording first.\n\n"
                   "Enable HDR on your HDMI source before choosing an HDR10 preset.",
             xalign=0, wrap=True,
         )
         content.append(warning)
-        options = Gtk.DropDown.new_from_strings([label for label, _ in DEVICE_ACTIONS])
+        actions = (("Select a device action", ()), *DEVICE_ACTIONS)
+        options = Gtk.DropDown.new_from_strings([label for label, _ in actions])
         content.append(options)
-        button = Gtk.Button(label="Apply and restart bridge", sensitive=not self.recording)
+        button = Gtk.Button(label="Apply and restart bridge", sensitive=False)
         button.add_css_class("suggested-action")
         content.append(button)
         result = Gtk.Label(xalign=0, wrap=True, selectable=True)
@@ -569,10 +641,20 @@ class CaptureWindow(Gtk.ApplicationWindow):
         if self.recording:
             result.set_label("Stop the recording to change device settings.")
 
+        def update_apply(*_args):
+            selected = options.get_selected_item()
+            button.set_sensitive(
+                selected is not None and options.get_selected() > 0
+                and not self.control_pending and not self.recording
+            )
+
+        options.connect("notify::selected", update_apply)
+
         def finished(process, outcome):
             self.control_pending = False
-            button.set_sensitive(True)
             options.set_sensitive(True)
+            update_apply()
+            self.update_device_preset_label()
             try:
                 _ok, _stdout, stderr = process.communicate_utf8_finish(outcome)
                 if process.get_successful():
@@ -583,9 +665,9 @@ class CaptureWindow(Gtk.ApplicationWindow):
                 result.set_label(err.message)
 
         def apply(_button):
-            if self.control_pending or self.recording:
+            if self.control_pending or self.recording or not button.get_sensitive():
                 return
-            _, args = DEVICE_ACTIONS[options.get_selected()]
+            _, args = actions[options.get_selected()]
             try:
                 process = Gio.Subprocess.new(
                     ["/usr/bin/pkexec", "--disable-internal-agent",
