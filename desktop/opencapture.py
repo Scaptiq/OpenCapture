@@ -14,7 +14,10 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Gst", "1.0")
 from gi.repository import Gio, GLib, Gst, Gtk, Pango
 
-from hdr import encoder_options, hardware_video_format, hdr_colorimetry, is_hdr10, recording_hardware_encoders
+from hdr import (
+    configure_va_encoder, encoder_options, hardware_video_format, hdr_colorimetry, is_hdr10,
+    recording_hardware_encoders,
+)
 from recordings import show_recordings
 from snapshot import save_snapshot
 from workspace import CSS, build_workspace
@@ -51,6 +54,7 @@ BRIDGE_MESSAGES = {
 QUALITY = {"compact": ("Compact", 28), "balanced": ("Balanced", 23), "high": ("High quality", 18)}
 FORMATS = {"mkv": "MKV", "mp4": "MP4"}
 AUDIO_CODECS = {"mkv": "Opus", "mp4": "AAC"}
+HARDWARE_START_TIMEOUT_SECONDS = 5
 CAPTURE_PRESETS = {
     "auto": "Automatic",
     "720p120": "720p120 SDR",
@@ -1127,13 +1131,15 @@ class CaptureWindow(Gtk.ApplicationWindow):
             raise
         self.destination, self.recording = destination, pipeline
         self.record_partial = partial
-        self.record_started = None if relay else time.monotonic()
+        self.record_started = None if relay or hardware else time.monotonic()
         self.record_origin = origin
         self.record_input = source
         self.record_audio = audio
         self.record_relay = relay_keyframe_time
         self.record_backend = backend
         self.record_hardware = hardware_state
+        if hardware_state:
+            GLib.timeout_add_seconds(HARDWARE_START_TIMEOUT_SECONDS, self.check_hardware_start, pipeline)
         self.last_recording_video_counts = None
         suffix = " · Source quality" if relay else ""
         if not relay and not audio:
@@ -1166,7 +1172,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
             options = (
                 "preset=p4 rc-mode=constqp bframes=0 zerolatency=true"
                 f" qp-const-i={quantizer} qp-const-p={quantizer}" if nvenc else
-                f"rate-control=cqp b-frames=0 qpi={quantizer} qpp={quantizer}"
+                "name=video_encoder"
             )
             video_encoder = (
                 f"{input_caps} ! {hardware} {options}"
@@ -1199,7 +1205,9 @@ class CaptureWindow(Gtk.ApplicationWindow):
         )
         source = pipeline.get_by_name("input")
         source.set_property("caps", caps)
-        if hdr and not hardware:
+        if hardware and not hardware.startswith("nv"):
+            configure_va_encoder(pipeline.get_by_name("video_encoder"), quantizer)
+        elif hdr and not hardware:
             pipeline.get_by_name("video_encoder").set_property("option-string", encoder_options(caps, quantizer))
         audio = pipeline.get_by_name("audio")
         if audio:
@@ -1208,6 +1216,15 @@ class CaptureWindow(Gtk.ApplicationWindow):
         if origin == Gst.CLOCK_TIME_NONE:
             raise RuntimeError("Wait until the preview clock is running.")
         return pipeline, source, audio, origin
+
+    def check_hardware_start(self, pipeline):
+        if pipeline == self.recording and self.record_hardware and not self.stop_pending:
+            _, _, output_started = self.record_hardware
+            if not output_started.is_set():
+                if not self.received_fps:
+                    return GLib.SOURCE_CONTINUE
+                self.retry_hardware_start("No encoded video arrived.")
+        return GLib.SOURCE_REMOVE
 
     def retry_hardware_start(self, error):
         if (not self.record_hardware or not self.record_input or not self.preview
@@ -1244,6 +1261,12 @@ class CaptureWindow(Gtk.ApplicationWindow):
         return queue_drops, rate.get_property("drop"), rate.get_property("duplicate")
 
     def update_record_stats(self, now):
+        if self.record_hardware and self.record_started is None:
+            _, _, output_started = self.record_hardware
+            if not output_started.is_set():
+                self.record_stats.set_label("Waiting for encoder…")
+                return
+            self.record_started = now
         if self.record_relay and self.record_started is None:
             self.record_started = self.record_relay()
             if self.record_started is None:
@@ -1292,7 +1315,12 @@ class CaptureWindow(Gtk.ApplicationWindow):
     def finish_recording(self, error=None):
         self.record_input = self.record_audio = None
         self.last_recording_video_counts = self.recording_video_counts()
-        self.dispose_pipeline(self.recording)
+        pipeline = self.recording
+        self.dispose_pipeline(pipeline)
+        no_encoded_video = self.record_hardware is not None and not self.record_hardware[2].is_set()
+        empty_hardware_recording = no_encoded_video and pipeline.get_by_name("audio") is None
+        if no_encoded_video:
+            error = error or "The encoder stopped before producing video."
         self.recording = None
         no_keyframe = self.record_relay is not None and self.record_relay() is None
         self.record_relay = None
@@ -1305,7 +1333,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.update_record_stats(time.monotonic())
         temporary = self.record_partial
         try:
-            if no_keyframe:
+            if no_keyframe or empty_hardware_recording:
                 temporary.unlink(missing_ok=True)
                 error = error or "No HDR video keyframe arrived."
             elif not error and temporary.stat().st_size:

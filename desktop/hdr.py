@@ -33,6 +33,21 @@ def hardware_video_format(hdr):
     return "h264", "NV12", "{high,main,constrained-baseline}"
 
 
+def configure_va_encoder(encoder, quality):
+    rate = encoder.find_property("rate-control")
+    modes = (
+        {value.value_nick: value for value in rate.enum_class.__enum_values__.values()}
+        if rate else {}
+    )
+    encoder.set_property("b-frames", 0)
+    encoder.set_property("qpi", quality)
+    if "cqp" in modes:
+        encoder.set_property("rate-control", modes["cqp"])
+        encoder.set_property("qpp", quality)
+    elif "icq" in modes:
+        encoder.set_property("rate-control", modes["icq"])
+
+
 def recording_hardware_encoders(caps):
     if not caps or not caps.is_fixed():
         return ()
