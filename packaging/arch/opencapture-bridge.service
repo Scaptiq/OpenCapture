@@ -7,6 +7,8 @@ Wants=opencapture-hdr-obs.service
 NotifyAccess=main
 ExecCondition=/usr/lib/opencapture/opencapture-bridge-unit --can-start
 ExecStartPre=/usr/bin/modprobe v4l2loopback
+# Empty unless the desktop app stores a capture mode override.
+Environment=OPENCAPTURE_MODE=
 EnvironmentFile=-/etc/opencapture/bridge-mode.conf
 Environment=OPENCAPTURE_HDR_OBS=1
 Environment=OPENCAPTURE_PRESET_FALLBACK=1
