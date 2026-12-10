@@ -14,7 +14,7 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gst", "1.0")
-from gi.repository import Gio, GLib, Gst, Gtk, Pango
+from gi.repository import Gio, GLib, Gsk, Gst, Gtk, Pango
 
 from capture_devices import (
     BRIDGE_INPUT, CaptureDevices, VideoMode, VideoModeProbeError, audio_inputs, automatic_video_caps,
@@ -125,7 +125,8 @@ AUDIO_CHAIN = (
 )
 DISPLAY_CHAIN = (
     " ! queue leaky=downstream max-size-buffers=2 ! videorate name=display_rate drop-only=true max-rate={rate}"
-    " ! videoconvertscale ! video/x-raw,width=960,height=540,pixel-aspect-ratio=1/1{format}"
+    # GTK scales and converts YUV on the GPU. Pass full-resolution frames to keep the preview sharp and current.
+    " ! videoconvertscale n-threads=4 ! video/x-raw,pixel-aspect-ratio=1/1{format}"
     # Keep the scaled frames in system memory for virtual display drivers.
     " ! identity drop-allocation=true ! gtk4paintablesink name=screen sync=false async=false"
 )
@@ -1583,8 +1584,15 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.sync_preferences()
         self.picture.set_paintable(None)
 
+    def renders_hdr_on_gpu(self):
+        # GTK maps BT.2100 PQ frames to the display's color state while it renders them.
+        # Only the software renderer needs the service's pre-converted SDR preview.
+        renderer = self.get_renderer()
+        return renderer is not None and not isinstance(renderer, Gsk.CairoRenderer)
+
     def update_tonemapped_preview(self, now):
-        if not self.using_bridge() or not self.hdr_input or not HDR_PREVIEW_READY.is_file():
+        if (not self.using_bridge() or not self.hdr_input or not HDR_PREVIEW_READY.is_file()
+                or self.renders_hdr_on_gpu()):
             self.stop_tonemapped_preview()
             return
         if self.tonemapped_preview or now < self.tonemapped_retry_after:
@@ -1596,7 +1604,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         try:
             pipeline = Gst.parse_launch(
                 "v4l2src name=input io-mode=mmap ! video/x-raw,format=I420"
-                + DISPLAY_CHAIN.format(rate=self.preview_rate, format=",format=BGRA")
+                + DISPLAY_CHAIN.format(rate=self.preview_rate, format="")
             )
             pipeline.get_by_name("input").set_property("device", device)
             self.watch(pipeline)

@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from fractions import Fraction
+import functools
 import os
 from pathlib import Path
 import re
@@ -22,6 +23,33 @@ HDR_LABEL = "OpenCapture HDR Conversion"
 OBS_LABEL = "Elgato 4K X (Bridge)"
 PREVIEW_LABEL = "OpenCapture SDR Preview"
 MODE_PATTERN = re.compile(r"P010:(\d+)x(\d+)@(\d+(?:/\d+)?)")
+FFMPEG = "/usr/bin/ffmpeg"
+# Vulkan tone mapping keeps up with 4K30 HDR10 at full resolution. The CPU fallback is limited to 1080p.
+GPU_HDR_TO_SDR = (
+    "hwupload,libplacebo=w={width}:h={height}:tonemapping=hable:colorspace=bt709:color_primaries=bt709"
+    ":color_trc=bt709:range=tv:format=yuv420p,hwdownload,format=yuv420p"
+)
+GPU_MAX_SIZE = (3840, 2160)
+CPU_MAX_SIZE = (1920, 1080)
+gpu_failed = False
+
+
+class ToneMappingError(RuntimeError):
+    """The ffmpeg tone mapper exited."""
+
+
+@functools.cache
+def gpu_tone_mapping_available():
+    command = [
+        FFMPEG, "-nostdin", "-loglevel", "error", "-init_hw_device", "vulkan",
+        "-f", "lavfi", "-i", "color=size=64x64:duration=0.1,format=p010le,setparams=color_primaries=bt2020"
+        ":color_trc=smpte2084:colorspace=bt2020nc:range=tv",
+        "-vf", GPU_HDR_TO_SDR.format(width=64, height=64), "-f", "null", "-",
+    ]
+    try:
+        return subprocess.run(command, capture_output=True, timeout=30).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
 
 
 @dataclass(frozen=True)
@@ -30,9 +58,12 @@ class Feed:
     obs: Path
     preview: Path
     source_caps: str
+    input_width: int
+    input_height: int
     width: int
     height: int
     fps: Fraction
+    gpu: bool
 
 
 def active_feed():
@@ -60,10 +91,17 @@ def active_feed():
         f"video/x-raw,format=P010_10LE,width={width},height={height},"
         f"framerate={fps.numerator}/{fps.denominator}"
     )
-    scale = min(1, 1920 / width, 1080 / height)
+    gpu = not gpu_failed and gpu_tone_mapping_available()
+    # The GPU path scales inside the tone mapper. The CPU path receives frames already scaled.
+    max_width, max_height = GPU_MAX_SIZE if gpu else CPU_MAX_SIZE
+    scale = min(1, max_width / width, max_height / height)
     # Match the default tightly packed strides of P010 and I420 in both pipes.
-    width, height = int(width * scale) & ~7, int(height * scale) & ~1
-    return Feed(source, obs, preview, source_caps, width, height, min(fps, Fraction(60)))
+    output_width, output_height = int(width * scale) & ~7, int(height * scale) & ~1
+    input_width, input_height = (width & ~7, height & ~1) if gpu else (output_width, output_height)
+    return Feed(
+        source, obs, preview, source_caps, input_width, input_height,
+        output_width, output_height, min(fps, Fraction(60)), gpu,
+    )
 
 
 def start(pipeline):
@@ -82,13 +120,15 @@ def check_bus(pipeline):
 
 def publish(feed, ready):
     fps = f"{feed.fps.numerator}/{feed.fps.denominator}"
+    tone_map = GPU_HDR_TO_SDR.format(width=feed.width, height=feed.height) if feed.gpu else HDR_TO_SDR
     command = [
-        "/usr/bin/ffmpeg", "-nostdin", "-loglevel", "error", "-filter_threads", "2",
+        FFMPEG, "-nostdin", "-loglevel", "error", "-filter_threads", "2",
+        *(("-init_hw_device", "vulkan") if feed.gpu else ()),
         "-f", "rawvideo", "-pixel_format", "p010le",
-        "-video_size", f"{feed.width}x{feed.height}", "-framerate", fps,
+        "-video_size", f"{feed.input_width}x{feed.input_height}", "-framerate", fps,
         "-colorspace", "bt2020nc", "-color_primaries", "bt2020",
         "-color_trc", "smpte2084", "-color_range", "tv", "-i", "pipe:0",
-        "-vf", HDR_TO_SDR, "-pix_fmt", "yuv420p", "-threads:v", "1", "-f", "rawvideo", "pipe:1",
+        "-vf", tone_map, "-pix_fmt", "yuv420p", "-threads:v", "1", "-f", "rawvideo", "pipe:1",
     ]
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as conversion:
         input_pipeline = output_pipeline = None
@@ -104,7 +144,7 @@ def publish(feed, ready):
             input_pipeline = Gst.parse_launch(
                 f"v4l2src name=input io-mode=mmap ! {feed.source_caps}"
                 " ! videorate drop-only=true max-rate=60 ! videoscale"
-                f" ! video/x-raw,format=P010_10LE,width={feed.width},height={feed.height},framerate={fps}"
+                f" ! video/x-raw,format=P010_10LE,width={feed.input_width},height={feed.input_height},framerate={fps}"
                 " ! queue leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0"
                 f" ! fdsink fd={conversion.stdin.fileno()} sync=false async=false"
             )
@@ -122,7 +162,7 @@ def publish(feed, ready):
                 check_bus(input_pipeline)
                 check_bus(output_pipeline)
                 if conversion.poll() is not None:
-                    raise RuntimeError(f"Tone mapping exited with status {conversion.returncode}.")
+                    raise ToneMappingError(f"Tone mapping exited with status {conversion.returncode}.")
                 rendered = min(
                     sink.get_property("stats").get_value("rendered") for sink in (obs, preview)
                 )
@@ -130,7 +170,8 @@ def publish(feed, ready):
                     if not last_count:
                         ready.touch()
                         print(f"Publishing tone-mapped SDR to /dev/{feed.obs.name} and /dev/{feed.preview.name}: "
-                              f"{feed.width}x{feed.height} at {float(feed.fps):.2f} fps")
+                              f"{feed.width}x{feed.height} at {float(feed.fps):.2f} fps"
+                              f" ({'Vulkan' if feed.gpu else 'CPU'} tone mapping)")
                     last_count = rendered
                     last_progress = time.monotonic()
                 elif time.monotonic() - last_progress >= 5:
@@ -146,6 +187,7 @@ def publish(feed, ready):
 
 
 def main():
+    global gpu_failed
     Gst.init(None)
     ready = Path(os.environ["RUNTIME_DIRECTORY"]) / "preview-ready"
     ready.unlink(missing_ok=True)
@@ -161,6 +203,9 @@ def main():
                 publish(feed, ready)
             except (GLib.Error, OSError, RuntimeError) as error:
                 print(f"HDR to SDR bridge interrupted: {error}")
+                if feed.gpu and isinstance(error, ToneMappingError):
+                    gpu_failed = True
+                    print("Using CPU tone mapping from now on.")
                 time.sleep(2)
         else:
             time.sleep(1)
