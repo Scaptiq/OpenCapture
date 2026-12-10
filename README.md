@@ -1,56 +1,66 @@
 <p align="center">
-  <img src="docs/assets/opencapture.svg" width="104" height="104" alt="">
+  <img src="docs/assets/opencapture.svg" width="128" height="128" alt="OpenCapture logo">
 </p>
 <h1 align="center">OpenCapture</h1>
-<p align="center"><strong>HDMI capture for Linux</strong></p>
+<p align="center"><strong>HDMI capture for Linux. Plug in your console, see it, record it.</strong></p>
 <p align="center">
-  <a href="https://github.com/Scaptiq/OpenCapture/releases">Download OpenCapture</a> ·
-  <a href="#install-on-arch-or-cachyos">Install</a> ·
-  <a href="#use-with-obs">Use with OBS</a> ·
+  <a href="https://github.com/Scaptiq/OpenCapture/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/Scaptiq/OpenCapture?include_prereleases&label=release&color=e5484d"></a>
+  <a href="LICENSE"><img alt="License: GPL-3.0" src="https://img.shields.io/badge/license-GPL--3.0-3d8bfd"></a>
+  <img alt="Linux x86_64" src="https://img.shields.io/badge/platform-Linux%20x86__64-23262c">
+</p>
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#use-with-obs">OBS</a> ·
   <a href="#capture-in-hdr10">HDR10</a> ·
+  <a href="#supported-hardware-and-testing">Hardware</a> ·
   <a href="#contribute-device-support">Contribute</a>
 </p>
 
-OpenCapture is an open-source capture studio for Linux. Preview HDMI, monitor
-stereo audio, and record SDR or HDR10 from one desktop app. Choose a standard
-Linux V4L2 capture device or use the dedicated Elgato 4K X bridge. The 4K X
-system bridge starts at boot so OBS can receive video with OpenCapture closed.
+OpenCapture is an open-source capture app for Linux. It shows your HDMI source
+with sound, records SDR or true 10-bit HDR10, and feeds OBS. It works with
+standard Linux (V4L2) capture cards and has a dedicated driver bridge for the
+**Elgato 4K X** that gets 4K60 and 4K HDR10 out of the card.
 
-## What you can do
+## Highlights
 
-| Feature | In OpenCapture |
-| --- | --- |
-| Preview | Live picture, HDMI audio meter, playback monitoring, fullscreen, and PNG snapshots |
-| Record | H.264 SDR or HEVC Main 10 HDR in MKV or MP4, with HDMI audio and a local recording library |
-| Configure | Select capture presets, HDMI range, EDID source, hardware tone mapping, or USB speed. Enable or disable the 4K X's custom EDID preset. |
-| Diagnose | See advertised USB modes, negotiated link speed, and frame rates along the preview and recording paths |
-| Use OBS | Capture from the independent bridge in SDR or native HDR10 |
+- **Follows your console.** With the Elgato 4K X, OpenCapture reads what the
+  HDMI source sends (resolution, frame rate, HDR, device name) the same way
+  Elgato's own software does. The capture mode switches by itself: 4K60 for SDR,
+  4K30 HDR10 for HDR, or 4K60 SDR if you choose **Convert to SDR**.
+- **Low latency preview.** The picture goes straight to the GPU; GTK tone maps
+  HDR10 for SDR screens. Fullscreen shows nothing but the picture.
+- **Real HDR10 recording.** HEVC Main 10 with BT.2020/PQ and mastering metadata
+  through NVENC, VA-API (AMD/Intel) or the CPU, in MKV or MP4.
+- **OBS without the app.** A system bridge starts at boot and publishes SDR and
+  native HDR10 sources for OBS Studio, even with OpenCapture closed.
+- **Simple by default.** Sound on, one level meter, three quality steps.
+  Encoders, capture modes and diagnostics live under **Advanced**.
 
-Choose **30 fps** or **60 fps** under **Signal → Preview rate** for the local
-preview. The limit applies to both SDR and tone-mapped HDR preview. The
-recording rate and independent OBS source follow their existing settings.
+## Install
 
-Choose **Video encoder** in **Recording settings**. **Automatic** tries compatible
-GPU encoders and can fall back to the CPU before the first frame. You can also
-choose **VA-API (AMD and Intel)**, **NVIDIA NVENC**, or **CPU**. A selected GPU
-encoder requires support for the current capture mode. The recording panel shows
-the encoder in use during capture. If the CPU cannot keep up with 4K HDR10, the
-recording keeps the source timestamps and can have a variable frame rate.
+### AppImage (any distribution)
 
-Choose **MKV** to use a matching hardware encoder with HDR10 mastering-display
-or content-light metadata. Matroska stores those values in the video track.
-Select **Automatic** or **CPU** to preserve that metadata in an MP4 recording.
-**Diagnostics → Capture** lists hardware encoder matches for the current signal
-and selected container.
+Download `OpenCapture-<version>-x86_64.AppImage` from the
+[releases](https://github.com/Scaptiq/OpenCapture/releases), make it executable
+and run it:
 
-## Install on Arch or CachyOS
+```sh
+chmod +x OpenCapture-*-x86_64.AppImage
+./OpenCapture-*-x86_64.AppImage
+```
 
-One OpenCapture package installs and updates the desktop app with its capture
-library and HDR tools, device controls, diagnostics, the boot-time OBS bridge,
-the native OBS SDR and HDR10 sources, and the HDR loopback driver.
+The AppImage brings Python, GTK 4 and GStreamer with it and works with any
+V4L2 capture card. The Elgato 4K X bridge, its loopback driver and the OBS
+sources run as system services, so they come with the Arch package. Run the
+bridge tools from the AppImage with `./OpenCapture-*.AppImage --bridge --help`.
 
-1. Open the current preview and download the `opencapture-<version>-<release>-x86_64.pkg.tar.zst`
-   file under **Assets**. [OpenCapture releases](https://github.com/Scaptiq/OpenCapture/releases)
+### Arch Linux and CachyOS (full setup)
+
+One package installs the app, the Elgato 4K X bridge, the HDR tools, the OBS
+SDR and HDR10 sources and the HDR loopback driver.
+
+1. Download `opencapture-<version>-<release>-x86_64.pkg.tar.zst` from the
+   [releases](https://github.com/Scaptiq/OpenCapture/releases).
 2. Open **Octopi** and install the kernel headers that match your running
    kernel. On CachyOS, you can get Octopi from Shelly.
 3. If Octopi lists a separately installed **opencapture-v4l2loopback-dkms**
@@ -62,29 +72,66 @@ the native OBS SDR and HDR10 sources, and the HDR loopback driver.
 5. Restart Linux to load the driver built by DKMS, then open **OpenCapture**
    from the application menu.
 
-The packaged bridge runs as **opencapture-bridge.service**. Updates can briefly
-restart an active bridge as they migrate its service name. The package imports
-previous capture settings when `/etc/opencapture/capture.conf` is absent.
-The **Device settings** panel still controls the graphical presets.
+Or from a terminal: `sudo pacman -U opencapture-*-x86_64.pkg.tar.zst`.
 
-HDMI audio uses the desktop session's existing PulseAudio or PipeWire
-PulseAudio service. OpenCapture identifies the 4K X by its USB IDs when the
-audio server provides them. The **HDMI audio** panel shows the left and right
-channels separately. **Monitor** plays HDMI through the system's current sound
-output and resumes after HDMI audio reconnects. OpenCapture remembers playback
-volume and records HDMI in stereo at the source level. **Record HDMI audio** is on by
-default for local recordings. OpenCapture writes silence until audio arrives,
-including when a recording begins before the HDMI audio source appears. After audio arrives,
-it waits for the same source if the connection drops. Clear **Record HDMI audio**
-in **Recording settings** to save video only. For setup or device changes that
-need administrator access, the desktop presents an authentication dialog.
+The packaged bridge runs as **opencapture-bridge.service**. The package imports
+previous capture settings when `/etc/opencapture/capture.conf` is absent.
+
+## Using OpenCapture
+
+The side panel shows what is connected and keeps the everyday choices in one
+place:
+
+| Section | What it does |
+| --- | --- |
+| Source | The connected device in plain words, for example *PlayStation 5 · 4K · 59.94 fps · HDR*. With the 4K X, **HDR games** chooses **Keep HDR** (true HDR10, 4K at 30 fps) or **Convert to SDR** (the card tone maps, 4K at 60 fps). |
+| Sound | **Hear game sound** plays HDMI audio on this computer. **Include sound in recordings** is on by default. |
+| Recordings | **Smaller**, **Balanced** or **Best** quality, and the folder recordings go to. |
+| Advanced | Capture input and mode, audio input, preview rate, format and encoder, device settings and diagnostics. |
+
+The bar under the picture has the volume and level meter, **Snapshot**,
+**Record** with the running time, the free disk space and **Fullscreen**.
+Double-click the picture or press **F11** for fullscreen; **Esc** leaves it.
+**Library** lists your recordings. Shortcuts: **Ctrl+Shift+R** record,
+**Ctrl+Shift+S** snapshot, **Ctrl+L** library.
+
+### Recording details
+
+Choose **Video encoder** in **Advanced → Recording format and encoder**.
+**Automatic** tries compatible GPU encoders and can fall back to the CPU before
+the first frame. You can also choose **VA-API (AMD and Intel)**, **NVIDIA
+NVENC**, or **CPU**. If the CPU cannot keep up with 4K HDR10, the recording
+keeps the source timestamps and can have a variable frame rate.
+
+Choose **MKV** to use a matching hardware encoder with HDR10 mastering-display
+or content-light metadata. Select **Automatic** or **CPU** to preserve that
+metadata in an MP4 recording.
+
+HDMI audio uses the desktop session's PulseAudio or PipeWire service.
+OpenCapture records HDMI in stereo at the source level and writes silence until
+audio arrives, including when a recording begins before the HDMI audio source
+appears. If the connection drops, it waits for the same source.
+
+### HDMI signal detection (Elgato 4K X)
+
+The bridge polls the card once per second with the same read-only commands
+Elgato's software uses and publishes the result in `/run/opencapture/signal`.
+Read it yourself with:
+
+```sh
+sudo opencapture-bridge --device 4k-x --signal
+# 3840x2160p@59.94 Hz HDR10 from SCEI PS5
+```
+
+With the **Match source** preset (the default) the bridge reopens the capture
+in the matching mode when the source changes.
 
 ## Choose a capture input
 
-Select your card under **Capture input**. Standard Linux Video4Linux (V4L2)
+Open **Advanced** and select your card under **Capture input**. Standard Linux Video4Linux (V4L2)
 devices use **Automatic** by default. In **Capture mode**, choose a resolution,
 frame rate, and video format from the concrete modes the device reports. The
-Signal panel shows the negotiated mode and the measured frame rate. OpenCapture
+**Advanced** section shows the negotiated mode and the measured frame rate. OpenCapture
 remembers the choice for that device when it reconnects to the same port.
 Choose **Automatic** again if the selected mode stops working or the device
 only reports ranges.
@@ -99,8 +146,8 @@ For these devices, use **Audio input** to choose the card's Linux audio source.
 unambiguous source on the same USB device. Choose the appropriate source
 manually if your card exposes more than one or uses a separate audio device.
 
-Select **Elgato 4K X bridge** to use the 4K X capture presets and hardware
-controls. Standard V4L2 devices can also be opened directly in OBS. A device
+Select **Elgato 4K X bridge** to use the 4K X capture presets, signal
+detection and hardware controls. Standard V4L2 devices can also be opened directly in OBS. A device
 that permits one application at a time may need to be closed in OpenCapture
 before OBS can open it.
 
@@ -171,17 +218,19 @@ three views so you can share a setup or capture problem.
 
 ## Capture in HDR10
 
-1. Enable HDR10 on your HDMI source and select **Automatic HDR10** or a
-   fixed HDR10 preset. The 4K30, 1440p60, and 1080p120 HDR10 modes need
-   a 10 Gbps USB link.
+1. Enable HDR10 on your HDMI source. With **Match source** and **Keep HDR**,
+   OpenCapture switches to HDR10 by itself. You can also pick **Automatic
+   HDR10** or a fixed HDR10 preset. The 4K30, 1440p60, and 1080p120 HDR10
+   modes need a 10 Gbps USB link.
 2. Record in OpenCapture to keep the 10-bit BT.2020/PQ video. The app preview,
    PNG snapshots, and standard OBS bridge use an SDR tone map.
 3. To share an SDR version, open **Library** and select **Export SDR copy** on
    an HDR10 recording. The new MP4 keeps the source resolution, frame timing
    and audio. OpenCapture saves it next to the original.
 
-For the capture card's own HDR-to-SDR conversion, use an SDR preset and set
-**HDR to SDR tone mapping** to **On** in Device settings.
+For the capture card's own HDR-to-SDR conversion choose **Convert to SDR**
+under **HDR games**. With a fixed SDR preset, set **HDR to SDR tone mapping**
+to **On** in Device settings instead.
 
 ## Supported hardware and testing
 
@@ -189,12 +238,11 @@ See [capture devices](docs/CAPTURE_DEVICES.md) for documented hardware and
 verification criteria. The dedicated OBS bridge targets the 4K X, and the
 bridge CLI includes device controls for the 4K S.
 
-CachyOS testing has covered graphical installation, SDR and HDR10 recording
-with test signals, HDMI audio recovery with a test source, and independent
-OBS capture through a temporary interruption. Native peak frame rates,
-Radeon HEVC Main 10 throughput, and physical 4K X reconnect with a PS5
-remain to be verified. VMware USB passthrough is disabled in our test VM
-following Windows host crashes in its USB driver.
+Tested on CachyOS with an Elgato 4K X on a 10 Gbps port and a PlayStation 5:
+4K60 SDR without gaps, 4K30 HDR10 (P010), live HDR10 MKV recording with NVENC
+and VA-API, HDMI signal detection, graphical installation, HDMI audio recovery
+and independent OBS capture through an interruption. Radeon HEVC Main 10
+throughput and physical reconnects remain to be verified.
 
 ## Contribute device support
 
@@ -209,6 +257,7 @@ modes you tested. Reports from OBS or other Linux capture apps are welcome.
 - [Capture engine, formats, and troubleshooting](docs/CAPTURE.md)
 - [Bridge command-line reference](docs/CLI.md)
 - [Arch package recipe](packaging/arch/PKGBUILD)
+- [AppImage build script](packaging/appimage/build.sh)
 - [Development builds](https://github.com/Scaptiq/OpenCapture/actions/workflows/release.yml)
 
 OpenCapture is an independent community project.

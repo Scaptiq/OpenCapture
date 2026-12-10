@@ -1,9 +1,25 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-labelledby="title">
   <title id="title">OpenCapture</title>
-  <rect x="4" y="4" width="120" height="120" rx="26" fill="#252e3a" stroke="#718496" stroke-width="2"/>
-  <g fill="none" stroke="#80dbc2" stroke-width="9" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M72 40H40a11 11 0 0 0-11 11v1m0 24v1a11 11 0 0 0 11 11h48a11 11 0 0 0 11-11V62"/>
-    <path d="M24 64h42m-11-11 11 11-11 11"/>
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#23262c"/>
+      <stop offset="1" stop-color="#0f1012"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0.55" stop-color="#e5484d" stop-opacity="0.35"/>
+      <stop offset="1" stop-color="#e5484d" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#tile)"/>
+  <rect x="4.75" y="4.75" width="118.5" height="118.5" rx="27.25" fill="none" stroke="#ffffff" stroke-opacity="0.08" stroke-width="1.5"/>
+  <!-- A 16:9 viewfinder: the captured picture. -->
+  <g fill="none" stroke="#e7e8ea" stroke-width="7" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M24 50V42a8 8 0 0 1 8-8h10"/>
+    <path d="M86 34h10a8 8 0 0 1 8 8v8"/>
+    <path d="M104 78v8a8 8 0 0 1-8 8H86"/>
+    <path d="M42 94H32a8 8 0 0 1-8-8v-8"/>
   </g>
-  <circle cx="98" cy="40" r="10" fill="#fc8d6a"/>
+  <!-- Recording. -->
+  <circle cx="64" cy="64" r="24" fill="url(#glow)"/>
+  <circle cx="64" cy="64" r="13" fill="#e5484d"/>
 </svg>
