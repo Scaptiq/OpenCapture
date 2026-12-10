@@ -43,6 +43,15 @@ impl ElgatoDevice {
         Self::open_device(&found.device, found.model, found.pid)
     }
 
+    /// Open the 4K X control interface for repeated read-only polling. A kernel
+    /// driver detached here stays detached so each poll does not rebind it.
+    pub(crate) fn open_4kx_for_polling(context: &Context) -> Result<Self, ElgatoError> {
+        let found = Self::find_device(context, Some(DeviceModel::Elgato4KX))?;
+        let mut device = Self::open_device(&found.device, found.model, found.pid)?;
+        device.kernel_driver_was_active = false;
+        Ok(device)
+    }
+
     pub(crate) fn open_device(
         device: &Device<Context>,
         model: DeviceModel,

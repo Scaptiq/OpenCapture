@@ -1168,7 +1168,7 @@ pub(crate) fn run_capture_with_outputs(
     opts: &CaptureOptions,
     mirrors: Vec<CaptureMirror>,
     stream: Option<VideoStreamInfo>,
-    mut progress: Option<&mut dyn FnMut(CaptureProgress)>,
+    mut progress: Option<&mut dyn FnMut(CaptureProgress) -> bool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if opts.urb_count == 0 || opts.urb_size < 16 * 1024 {
         return Err("URB count must be >= 1 and URB size >= 16384 bytes".into());
@@ -1464,9 +1464,10 @@ pub(crate) fn run_capture_with_outputs(
             let mibs = ctx.raw_bytes.saturating_sub(last_bytes) as f64 / (1024.0 * 1024.0) / report_dt;
             let dropped = dropped_shared.load(Ordering::Relaxed);
             let uvc_errors = uvc_err_shared.load(Ordering::Relaxed);
+            let mut keep_running = true;
             if let Some(report) = progress.as_mut() {
                 let written = written_shared.load(Ordering::Relaxed);
-                report(CaptureProgress {
+                keep_running = report(CaptureProgress {
                     assembled_fps: fps,
                     output_fps: written.saturating_sub(last_written) as f64 / report_dt,
                     output_frames: written,
@@ -1493,6 +1494,9 @@ pub(crate) fn run_capture_with_outputs(
             last_bytes = ctx.raw_bytes;
             last_frames = emitted;
             last_report = Instant::now();
+            if !keep_running {
+                break;
+            }
         }
     }
 

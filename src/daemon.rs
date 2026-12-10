@@ -34,6 +34,7 @@ use crate::device::ElgatoDevice;
 use crate::diagnostics::{detect_hypervisor, read_4kx_link_speed_mbps};
 use crate::error::ElgatoError;
 use crate::settings::{DeviceModel, HdrToneMapping};
+use crate::signal::{HdmiSignal, SIGNAL_RECORD_PATH, SignalMonitor};
 
 /// Default configuration file read by `--daemon`.
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/opencapture/capture.conf";
@@ -428,6 +429,31 @@ fn choose_hdr_mode(
     )))
 }
 
+/// Pick the capture mode that matches what the HDMI source sends, as
+/// Elgato's "match source" does. HDR sources use P010 at the closest mode the
+/// USB link carries; SDR sources use the source resolution and rate.
+fn choose_source_mode(
+    modes: &[UvcVideoMode],
+    signal: &HdmiSignal,
+    speed_mbps: Option<u32>,
+    is_vm: bool,
+) -> Option<CaptureMode> {
+    if !signal.locked {
+        return None;
+    }
+    let size = Some((signal.width, signal.height));
+    let fps = Some(signal.whole_fps().clamp(1, 240));
+    if signal.is_hdr() {
+        return choose_hdr_mode(modes, size, fps, speed_mbps, is_vm)
+            .or_else(|_| choose_hdr_mode(modes, size, None, speed_mbps, is_vm))
+            .or_else(|_| choose_hdr_mode(modes, None, None, speed_mbps, is_vm))
+            .ok();
+    }
+    choose_best_mode(modes, None, size, fps, speed_mbps, is_vm)
+        .or_else(|_| choose_best_mode(modes, None, None, None, speed_mbps, is_vm))
+        .ok()
+}
+
 fn choose_bridge_mode(
     modes: &[UvcVideoMode],
     config: &DaemonConfig,
@@ -633,6 +659,9 @@ pub fn run_daemon(
         && overrides.fps.is_some()
         && overrides.v4l2_out.is_none();
     platform::install_signal_handlers();
+    // Without an explicit format, size or rate the bridge follows the source.
+    let match_source = cfg.format.is_none() && cfg.size.is_none() && cfg.fps.is_none();
+    let signal = SignalMonitor::spawn(SIGNAL_RECORD_PATH.into(), platform::stop_requested);
 
     let mut announced_usb_wait = false;
     let mut announced_v4l2_wait = false;
@@ -699,13 +728,31 @@ pub fn run_daemon(
         let packaged_output =
             uses_packaged_obs_output(sys_root, Path::new("/dev"), cfg.v4l2_out.as_deref());
 
-        let ((format, width, height, fps), fallback_link) = match choose_bridge_mode(
-            &info.modes,
-            &cfg,
-            speed_mbps,
-            is_vm,
-            managed_preset && packaged_output,
-        ) {
+        if match_source && signal.current().is_none() {
+            // The first reading takes about two seconds. Waiting for it avoids
+            // opening in a default mode and switching right after.
+            for _ in 0..30 {
+                if signal.current().is_some() || platform::stop_requested() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+        let source_mode = match_source
+            .then(|| signal.current())
+            .flatten()
+            .and_then(|current| choose_source_mode(&info.modes, &current, speed_mbps, is_vm));
+        let chosen = match source_mode {
+            Some(mode) => Ok((mode, None)),
+            None => choose_bridge_mode(
+                &info.modes,
+                &cfg,
+                speed_mbps,
+                is_vm,
+                managed_preset && packaged_output,
+            ),
+        };
+        let ((format, width, height, fps), fallback_link) = match chosen {
             Ok(m) => m,
             Err(err) => {
                 status.publish("mode-error", &err);
@@ -766,8 +813,11 @@ pub fn run_daemon(
                 sleep_interruptible(Duration::from_secs(2));
                 continue;
             }
-            let result = ElgatoDevice::open_device(&info.device, DeviceModel::Elgato4KX, info.pid)
-                .and_then(|device| device.set_hdr_mapping(HdrToneMapping::Off));
+            let result = {
+                let _control = signal.lock_control();
+                ElgatoDevice::open_device(&info.device, DeviceModel::Elgato4KX, info.pid)
+                    .and_then(|device| device.set_hdr_mapping(HdrToneMapping::Off))
+            };
             if let Err(err) = result {
                 status.publish("hdr-control-error", &err);
                 eprintln!("Could not disable 4K X tone mapping for HDR10 capture: {err}; retrying in 2s...");
@@ -803,8 +853,33 @@ pub fn run_daemon(
             eprintln!("{mode}");
         }
         status.publish("opening", &mode);
-        let mut report = |progress| status.report_capture(&mode, progress);
-        match run_capture_with_outputs(&opts, mirrors, Some(info), Some(&mut report)) {
+        let modes = info.modes.clone();
+        let running = (format, width, height, fps);
+        let mut source_changed = None;
+        let mut report = |progress| {
+            status.report_capture(&mode, progress);
+            if !match_source {
+                return true;
+            }
+            let Some(current) = signal.current() else { return true };
+            match choose_source_mode(&modes, &current, speed_mbps, is_vm) {
+                Some(wanted) if wanted != running => {
+                    source_changed = Some(current);
+                    false
+                }
+                _ => true,
+            }
+        };
+        let result = run_capture_with_outputs(&opts, mirrors, Some(info), Some(&mut report));
+        if let Some(current) = source_changed
+            && !platform::stop_requested()
+        {
+            // Reopen at once in the mode that matches the new signal.
+            status.publish("switching", format_args!("The source changed to {current}."));
+            eprintln!("Source changed to {current}; switching capture mode...");
+            continue;
+        }
+        match result {
             Ok(()) => {
                 if platform::stop_requested() {
                     break;
@@ -1362,6 +1437,31 @@ mod tests {
                 .unwrap(),
             (CaptureFormat::Mjpg, 3840, 2160, 120)
         );
+    }
+
+    #[test]
+    fn match_source_follows_the_hdmi_signal() {
+        use crate::signal::Eotf;
+        let modes = [
+            mode(CaptureFormat::Yu12, 3840, 2160, &[60, 30]),
+            mode(CaptureFormat::Yu12, 1920, 1080, &[120, 60]),
+            mode(CaptureFormat::P010, 3840, 2160, &[30]),
+            mode(CaptureFormat::P010, 1920, 1080, &[120, 60]),
+        ];
+        let signal = |width, height, refresh_centihertz, hdr| HdmiSignal {
+            locked: true,
+            width,
+            height,
+            refresh_centihertz,
+            hdr,
+            ..Default::default()
+        };
+        let pick = |signal: &HdmiSignal| choose_source_mode(&modes, signal, Some(10000), false);
+        assert_eq!(pick(&signal(3840, 2160, 5994, Some(Eotf::Pq))), Some((CaptureFormat::P010, 3840, 2160, 30)));
+        assert_eq!(pick(&signal(3840, 2160, 5994, Some(Eotf::Sdr))), Some((CaptureFormat::Yu12, 3840, 2160, 60)));
+        assert_eq!(pick(&signal(1920, 1080, 11988, None)), Some((CaptureFormat::Yu12, 1920, 1080, 120)));
+        assert_eq!(pick(&signal(1920, 1080, 6000, Some(Eotf::Pq))), Some((CaptureFormat::P010, 1920, 1080, 60)));
+        assert_eq!(pick(&HdmiSignal::default()), None);
     }
 
     #[test]

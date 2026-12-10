@@ -45,6 +45,7 @@ LEGACY_BRIDGE_SERVICE = "elgato4k-capture.service"
 HDR_OBS_SERVICE = "opencapture-hdr-obs.service"
 BRIDGE_UNIT = f"/usr/lib/systemd/system/{BRIDGE_SERVICE}"
 BRIDGE_MODE = Path("/etc/opencapture/bridge-mode.conf")
+HDMI_SIGNAL = Path("/run/opencapture/signal")
 CAPTURE_CONFIG = Path("/etc/opencapture/capture.conf")
 LEGACY_CAPTURE_CONFIG = Path("/etc/elgato4k/capture.conf")
 SDR_PREVIEW_LABEL = "OpenCapture SDR Preview"
@@ -77,7 +78,7 @@ AUDIO_CODECS = {"mkv": "Opus", "mp4": "AAC"}
 ENCODERS = {"auto": "Automatic", "cpu": "CPU", "va": "VA-API (AMD and Intel)", "nv": "NVIDIA NVENC"}
 HARDWARE_START_TIMEOUT_SECONDS = 5
 CAPTURE_PRESETS = {
-    "auto": "Automatic",
+    "auto": "Match source (automatic)",
     "720p120": "720p120 SDR",
     "1080p60": "1080p60 SDR",
     "1080p120": "1080p120 SDR",
@@ -210,6 +211,31 @@ def configured_capture_preset(service, path=BRIDGE_MODE, config_path=CAPTURE_CON
                 return "Custom bridge configuration"
     label = CAPTURE_PRESETS.get(key)
     return label if label and label.endswith(" (MJPEG)") == is_mjpeg else "Custom arguments"
+
+
+def read_hdmi_signal(path=HDMI_SIGNAL):
+    """The bridge's latest reading of the HDMI input, or None while unknown."""
+    try:
+        fields = dict(item.partition("=")[::2] for item in path.read_text().split())
+    except (OSError, UnicodeError):
+        return None
+    return fields if fields.get("signal") in {"locked", "none"} else None
+
+
+def friendly_source_name(raw):
+    """Turn the source product description into the name people know."""
+    if not raw:
+        return None
+    vendor, _, product = raw.replace("_", " ").partition(" ")
+    product = product.strip()
+    console = re.fullmatch(r"PS(\d)", product, re.IGNORECASE)
+    if vendor.upper() in {"SCEI", "SIE", "SONY"} and console:
+        return f"PlayStation {console[1]}"
+    if vendor.upper() in {"MSFT", "MICROSOFT"} and product:
+        return product
+    if vendor.upper() == "NINTENDO":
+        return f"Nintendo {product}".strip()
+    return f"{vendor} {product}".strip()
 
 
 def loopback_device(label):
@@ -1757,6 +1783,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.snapshot.set_sensitive(receiving and not self.snapshot_busy and not self.control_pending)
         self.update_record_stats(now)
         self.recording_badge.set_visible(self.recording is not None)
+        self.apply_hdmi_signal(receiving)
         self.update_storage()
         sync_simple_panel(self)
         self.record.set_sensitive(
@@ -2028,6 +2055,25 @@ class CaptureWindow(Gtk.ApplicationWindow):
                 self.record.add_css_class(css_class)
             else:
                 self.record.remove_css_class(css_class)
+
+    def apply_hdmi_signal(self, receiving):
+        """Describe the HDMI source from the bridge's own reading when available."""
+        if not self.using_bridge():
+            return
+        signal = read_hdmi_signal()
+        if signal is None:
+            return
+        if signal["signal"] != "locked":
+            self.source_name = None
+            if not receiving:
+                sync_source(self)
+            return
+        self.source_name = friendly_source_name(signal.get("source"))
+        try:
+            height = int(signal["height"])
+        except (KeyError, ValueError):
+            return
+        sync_source(self, height, signal.get("refresh"), signal.get("range", "SDR") != "SDR")
 
     def update_storage(self):
         recording = self.recording is not None

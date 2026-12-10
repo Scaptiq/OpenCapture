@@ -69,6 +69,7 @@ fn print_usage() {
     println!("    --install                   Install the standalone boot bridge and device rules");
     println!("    --uninstall                 Remove the standalone bridge and keep capture settings");
     println!("    --status                    Read current device settings");
+    println!("    --signal [--raw]            Read the HDMI input signal (4K X, read-only)");
     println!("    --firmware-version          Read firmware version\n");
     println!("    --hdmi-range <VALUE>        Set HDMI color range");
     println!("                                Values: auto, expand, shrink");
@@ -499,6 +500,24 @@ fn run(command_line: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if args.iter().any(|a| a == "--status") {
         println!("Reading current settings from {} (PID: 0x{:04x})...\n", device.model(), device.pid());
         print!("{}", device.read_status()?);
+        return Ok(());
+    }
+
+    if args.iter().any(|a| a == "--signal") {
+        let signal = device.read_hdmi_signal()?;
+        println!("{signal}");
+        println!("{}", signal.to_record());
+        if args.iter().any(|a| a == "--raw") {
+            for (command, response) in device.read_hdmi_signal_raw() {
+                match response {
+                    Ok(data) => println!(
+                        "0x{command:02x}: {}",
+                        data.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ")
+                    ),
+                    Err(err) => println!("0x{command:02x}: {err}"),
+                }
+            }
+        }
         return Ok(());
     }
 

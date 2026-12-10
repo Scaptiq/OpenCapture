@@ -25,6 +25,7 @@ mod error;
 mod hid;
 mod protocol;
 mod settings;
+mod signal;
 mod status;
 mod uvc;
 
@@ -41,4 +42,5 @@ pub use settings::{
     AudioInput, CustomEdidMode, DeviceModel, EdidRangePolicy,
     EdidSource, HdrToneMapping, UsbSpeed, VideoScaler,
 };
+pub use signal::{Eotf, HdmiSignal};
 pub use status::{CustomEdidStatus, DeviceStatus, ReadValue, UsbSpeedStatus};
