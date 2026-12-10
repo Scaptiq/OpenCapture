@@ -80,6 +80,9 @@ pub struct DaemonConfig {
     pub v4l2_out: Option<String>,
     pub urb_count: usize,
     pub urb_size: usize,
+    /// While following the source, capture HDR sources as SDR using the
+    /// card's own tone mapping. This allows 4K60 from an HDR source.
+    pub hdr_as_sdr: bool,
 }
 
 impl Default for DaemonConfig {
@@ -91,6 +94,7 @@ impl Default for DaemonConfig {
             v4l2_out: None,
             urb_count: DEFAULT_URB_COUNT,
             urb_size: DEFAULT_URB_SIZE,
+            hdr_as_sdr: false,
         }
     }
 }
@@ -210,6 +214,7 @@ impl DaemonConfig {
         if overrides.urb_size != DEFAULT_URB_SIZE {
             self.urb_size = overrides.urb_size;
         }
+        self.hdr_as_sdr |= overrides.hdr_as_sdr;
     }
 }
 
@@ -437,13 +442,14 @@ fn choose_source_mode(
     signal: &HdmiSignal,
     speed_mbps: Option<u32>,
     is_vm: bool,
+    hdr_as_sdr: bool,
 ) -> Option<CaptureMode> {
     if !signal.locked {
         return None;
     }
     let size = Some((signal.width, signal.height));
     let fps = Some(signal.whole_fps().clamp(1, 240));
-    if signal.is_hdr() {
+    if signal.is_hdr() && !hdr_as_sdr {
         return choose_hdr_mode(modes, size, fps, speed_mbps, is_vm)
             .or_else(|_| choose_hdr_mode(modes, size, None, speed_mbps, is_vm))
             .or_else(|_| choose_hdr_mode(modes, None, None, speed_mbps, is_vm))
@@ -741,7 +747,9 @@ pub fn run_daemon(
         let source_mode = match_source
             .then(|| signal.current())
             .flatten()
-            .and_then(|current| choose_source_mode(&info.modes, &current, speed_mbps, is_vm));
+            .and_then(|current| {
+                choose_source_mode(&info.modes, &current, speed_mbps, is_vm, cfg.hdr_as_sdr)
+            });
         let chosen = match source_mode {
             Some(mode) => Ok((mode, None)),
             None => choose_bridge_mode(
@@ -825,6 +833,17 @@ pub fn run_daemon(
                 continue;
             }
         }
+        if match_source && cfg.hdr_as_sdr && format != CaptureFormat::P010 {
+            // The card converts HDR to SDR itself. SDR sources pass unchanged.
+            let result = {
+                let _control = signal.lock_control();
+                ElgatoDevice::open_device(&info.device, DeviceModel::Elgato4KX, info.pid)
+                    .and_then(|device| device.set_hdr_mapping(HdrToneMapping::On))
+            };
+            if let Err(err) = result {
+                eprintln!("Could not enable 4K X tone mapping: {err}");
+            }
+        }
         drop(usb_ctx);
 
         eprintln!(
@@ -862,7 +881,7 @@ pub fn run_daemon(
                 return true;
             }
             let Some(current) = signal.current() else { return true };
-            match choose_source_mode(&modes, &current, speed_mbps, is_vm) {
+            match choose_source_mode(&modes, &current, speed_mbps, is_vm, cfg.hdr_as_sdr) {
                 Some(wanted) if wanted != running => {
                     source_changed = Some(current);
                     false
@@ -1456,12 +1475,17 @@ mod tests {
             hdr,
             ..Default::default()
         };
-        let pick = |signal: &HdmiSignal| choose_source_mode(&modes, signal, Some(10000), false);
+        let pick = |signal: &HdmiSignal| choose_source_mode(&modes, signal, Some(10000), false, false);
         assert_eq!(pick(&signal(3840, 2160, 5994, Some(Eotf::Pq))), Some((CaptureFormat::P010, 3840, 2160, 30)));
         assert_eq!(pick(&signal(3840, 2160, 5994, Some(Eotf::Sdr))), Some((CaptureFormat::Yu12, 3840, 2160, 60)));
         assert_eq!(pick(&signal(1920, 1080, 11988, None)), Some((CaptureFormat::Yu12, 1920, 1080, 120)));
         assert_eq!(pick(&signal(1920, 1080, 6000, Some(Eotf::Pq))), Some((CaptureFormat::P010, 1920, 1080, 60)));
         assert_eq!(pick(&HdmiSignal::default()), None);
+        let hdr = signal(3840, 2160, 5994, Some(Eotf::Pq));
+        assert_eq!(
+            choose_source_mode(&modes, &hdr, Some(10000), false, true),
+            Some((CaptureFormat::Yu12, 3840, 2160, 60))
+        );
     }
 
     #[test]

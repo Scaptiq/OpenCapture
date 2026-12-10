@@ -79,6 +79,7 @@ ENCODERS = {"auto": "Automatic", "cpu": "CPU", "va": "VA-API (AMD and Intel)", "
 HARDWARE_START_TIMEOUT_SECONDS = 5
 CAPTURE_PRESETS = {
     "auto": "Match source (automatic)",
+    "auto-sdr": "Match source, HDR as SDR",
     "720p120": "720p120 SDR",
     "1080p60": "1080p60 SDR",
     "1080p120": "1080p120 SDR",
@@ -179,6 +180,8 @@ def configured_capture_preset(service, path=BRIDGE_MODE, config_path=CAPTURE_CON
         args = match[1].split()
         if args == ["--format", "p010"]:
             key = "hdr-auto"
+        elif args == ["--hdr-as-sdr"]:
+            key = "auto-sdr"
         elif args:
             mode = re.fullmatch(
                 r"--format (yu12|mjpg|p010) --size (1280x720|1920x1080|2560x1440|3840x2160) --fps (30|60|120|144|240)",
@@ -191,7 +194,7 @@ def configured_capture_preset(service, path=BRIDGE_MODE, config_path=CAPTURE_CON
             is_mjpeg = color == "mjpg"
             if is_mjpeg and key == "2160p60":
                 key = "2160p60-mjpeg"
-    if key in {"auto", "hdr-auto"}:
+    if key in {"auto", "auto-sdr", "hdr-auto"}:
         capture_options = []
         for candidate in (config_path, legacy_path):
             try:
@@ -203,7 +206,7 @@ def configured_capture_preset(service, path=BRIDGE_MODE, config_path=CAPTURE_CON
             except (OSError, UnicodeError):
                 return "Unavailable"
         inherited = {"SIZE", "FPS"}
-        if key == "auto":
+        if key in {"auto", "auto-sdr"}:
             inherited.add("FORMAT")
         for line in capture_options:
             field, _, value = line.partition("=")
@@ -514,6 +517,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.container, self.quality, self.listen_level = "mkv", "balanced", 70
         self.encoder = "auto"
         self.include_hdmi_audio = True
+        self.syncing_panel = False
         self.preview_rate = PREVIEW_RATES[0]
         self.capture_input_key = BRIDGE_INPUT
         self.capture_input_name = BRIDGE_INPUT_LABEL
@@ -2055,6 +2059,40 @@ class CaptureWindow(Gtk.ApplicationWindow):
                 self.record.add_css_class(css_class)
             else:
                 self.record.remove_css_class(css_class)
+
+    def bridge_preset_key(self):
+        label = configured_capture_preset(self.bridge_state) if self.bridge_state else None
+        return next((key for key, value in CAPTURE_PRESETS.items() if value == label), None)
+
+    def set_bridge_preset(self, key):
+        """Apply a bridge capture preset after administrator approval."""
+        if self.control_pending or self.recording:
+            return
+        try:
+            process = Gio.Subprocess.new(
+                ["/usr/bin/pkexec", "--disable-internal-agent",
+                 "/usr/lib/opencapture/opencapture-control", "capture-mode", key],
+                Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE,
+            )
+        except GLib.Error as err:
+            self.note.set_label(err.message)
+            return
+        self.control_pending = True
+        self.note.set_label("Waiting for administrator approval…")
+
+        def finished(child, outcome):
+            self.control_pending = False
+            try:
+                _ok, _stdout, stderr = child.communicate_utf8_finish(outcome)
+                ok = child.get_successful()
+            except GLib.Error as err:
+                ok, stderr = False, err.message
+            self.bridge_check_after = 0
+            self.note.set_label("The bridge is switching modes." if ok
+                                else (stderr or "").strip() or "The change was cancelled.")
+            sync_simple_panel(self)
+
+        process.communicate_utf8_async(None, None, finished)
 
     def apply_hdmi_signal(self, receiving):
         """Describe the HDMI source from the bridge's own reading when available."""

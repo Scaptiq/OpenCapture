@@ -66,6 +66,7 @@ fn print_usage() {
     println!("                                Options: --config <PATH> (default: /etc/opencapture/capture.conf)");
     println!("                                         --format <auto|...> --size <auto|WxH> --fps <auto|N>");
     println!("                                         --v4l2-out <auto|DEV> --urb-count <N> --urb-size <BYTES>");
+    println!("                                         --hdr-as-sdr (follow the source, tone map HDR on the card)");
     println!("    --install                   Install the standalone boot bridge and device rules");
     println!("    --uninstall                 Remove the standalone bridge and keep capture settings");
     println!("    --status                    Read current device settings");
@@ -310,6 +311,11 @@ fn parse_daemon_args(
     while i < args.len() {
         let arg = args[i].as_str();
         if arg == "--daemon" {
+            i += 1;
+            continue;
+        }
+        if arg == "--hdr-as-sdr" {
+            overrides.hdr_as_sdr = true;
             i += 1;
             continue;
         }

@@ -8,7 +8,7 @@ fi
 
 case "$#:${1-}:${2-}" in
     1:restart:|1:read-status:) ;;
-    2:capture-mode:auto|2:capture-mode:720p120|2:capture-mode:1080p60|2:capture-mode:1080p120|2:capture-mode:1080p144|2:capture-mode:1080p240) ;;
+    2:capture-mode:auto|2:capture-mode:auto-sdr|2:capture-mode:720p120|2:capture-mode:1080p60|2:capture-mode:1080p120|2:capture-mode:1080p144|2:capture-mode:1080p240) ;;
     2:capture-mode:1440p60|2:capture-mode:1440p120|2:capture-mode:1440p144) ;;
     2:capture-mode:2160p30|2:capture-mode:2160p60|2:capture-mode:2160p60-mjpeg|2:capture-mode:2160p120|2:capture-mode:2160p144) ;;
     2:capture-mode:hdr-auto|2:capture-mode:hdr-720p120|2:capture-mode:hdr-1080p60|2:capture-mode:hdr-1080p120|2:capture-mode:hdr-1440p30|2:capture-mode:hdr-1440p60|2:capture-mode:hdr-2160p30) ;;
@@ -66,6 +66,7 @@ if [[ $1 == capture-mode ]]; then
     fi
     case "$2" in
         auto) args= ;;
+        auto-sdr) args='--hdr-as-sdr' ;;
         720p120) args='--format yu12 --size 1280x720 --fps 120' ;;
         1080p60) args='--format yu12 --size 1920x1080 --fps 60' ;;
         1080p120) args='--format yu12 --size 1920x1080 --fps 120' ;;

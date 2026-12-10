@@ -44,6 +44,11 @@ def overlay_box(css_class, halign, valign, spacing=8):
     return box
 
 
+HDR_CHOICES = (("auto", "Keep HDR"), ("auto-sdr", "Convert to SDR"))
+HDR_HINTS = {
+    "auto": "Records true HDR10. 4K is limited to 30 fps.",
+    "auto-sdr": "The card converts to SDR. 4K at 60 fps.",
+}
 SIMPLE_QUALITY = (("compact", "Smaller"), ("balanced", "Balanced"), ("high", "Best"))
 NOTE_SECONDS = 6
 
@@ -286,6 +291,30 @@ def build_controls(window):
     window.source_hint = text("", "dim", wrap=True)
     source.append(window.source_hint)
 
+    # How HDR sources are captured. Only shown while the bridge follows the source.
+    window.hdr_choice = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+    window.hdr_choice.append(text("HDR games", "dim"))
+    hdr_segments = Gtk.Box(homogeneous=True)
+    hdr_segments.add_css_class("segmented")
+    window.hdr_buttons = {}
+    group = None
+    for key, label in HDR_CHOICES:
+        choice = Gtk.ToggleButton(label=label, group=group)
+        group = group or choice
+
+        def hdr_changed(toggle, key=key):
+            if toggle.get_active() and not window.syncing_panel and key != window.bridge_preset_key():
+                window.set_bridge_preset(key)
+
+        choice.connect("toggled", hdr_changed)
+        window.hdr_buttons[key] = choice
+        hdr_segments.append(choice)
+    window.hdr_choice.append(hdr_segments)
+    window.hdr_choice_hint = text("", "muted", wrap=True)
+    window.hdr_choice.append(window.hdr_choice_hint)
+    window.hdr_choice.set_visible(False)
+    source.append(window.hdr_choice)
+
     sound = panel_section(content, "Sound")
     window.hear_switch = Gtk.Switch()
     window.hear_switch.bind_property(
@@ -420,6 +449,16 @@ def sync_source(window, height=None, rate=None, hdr=False):
 
 
 def sync_simple_panel(window):
+    preset = window.bridge_preset_key()
+    following = window.using_bridge() and preset in window.hdr_buttons
+    window.hdr_choice.set_visible(following)
+    if following:
+        window.syncing_panel = True
+        window.hdr_buttons[preset].set_active(True)
+        window.syncing_panel = False
+        window.hdr_choice_hint.set_label(HDR_HINTS[preset])
+    for widget in window.hdr_buttons.values():
+        widget.set_sensitive(not window.control_pending and window.recording is None)
     relay = window.hdr_relay or window.record_relay
     recording = window.recording is not None
     choice = window.quality_buttons.get(window.quality)
