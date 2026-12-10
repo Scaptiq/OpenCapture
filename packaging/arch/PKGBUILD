@@ -1,14 +1,14 @@
 # Build from a full OpenCapture checkout.
 pkgname=opencapture
 pkgver=0.1.0
-pkgrel=58
+pkgrel=59
 pkgdesc='Linux capture studio for V4L2 inputs with an independent Elgato 4K X OBS bridge'
 arch=('x86_64')
 url='https://github.com/Scaptiq/OpenCapture'
 license=('GPL-3.0-or-later' 'GPL-2.0-or-later')
 depends=('gtk4>=4.20' 'python' 'python-gobject' 'libusb' 'gst-plugin-gtk4' 'gst-plugins-base'
          'gst-plugins-good' 'gst-plugins-bad' 'gst-plugins-ugly' 'gst-libav' 'gst-plugin-va' 'ffmpeg' 'libavif'
-         'dkms' 'libgudev' 'libpulse' 'polkit')
+         'dkms' 'libgudev' 'libpulse' 'polkit' 'acl')
 makedepends=('cargo' 'gst-plugins-base-libs' 'obs-studio>=33' 'simde')
 optdepends=('linux-cachyos-headers: DKMS headers for the standard CachyOS kernel'
             'linux-headers: DKMS headers for the standard Arch Linux kernel'
@@ -69,7 +69,7 @@ package() {
     ln -s opencapture-bridge.service "$pkgdir/usr/lib/systemd/system/elgato4k-capture.service"
     install -Dm644 "$startdir/opencapture-hdr-obs.service" "$pkgdir/usr/lib/systemd/system/opencapture-hdr-obs.service"
     install -Dm644 "$startdir/opencapture-loopback.conf" "$pkgdir/usr/lib/modprobe.d/opencapture-loopback.conf"
-    install -Dm644 "$startdir/70-opencapture.rules" "$pkgdir/usr/lib/udev/rules.d/70-opencapture.rules"
+    install -Dm644 "$startdir/72-opencapture.rules" "$pkgdir/usr/lib/udev/rules.d/72-opencapture.rules"
     install -Dm644 "$project/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
     install -Dm644 "$project/NOTICE.md" "$pkgdir/usr/share/licenses/$pkgname/NOTICE.md"
     install -Dm755 "$srcdir/opencapture-hdr.so" \

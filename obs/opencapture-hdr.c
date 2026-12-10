@@ -4,7 +4,10 @@
 #include <gst/video/video.h>
 #include <obs/obs-module.h>
 #include <obs/util/platform.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <string.h>
+#include <unistd.h>
 
 OBS_DECLARE_MODULE()
 
@@ -12,14 +15,19 @@ OBS_DECLARE_MODULE()
 #define PULL_TIMEOUT (100 * GST_MSECOND)
 #define SIGNAL_TIMEOUT (3 * GST_SECOND)
 
+#define HDR_LABEL "OpenCapture OBS HDR"
+#define SDR_LABEL "Elgato 4K X (Bridge)"
+#define HDR_RETRY (5 * GST_SECOND)
+
+/* Labels in order of preference. The HDR feed carries P010 PQ that OBS tone
+ * maps itself for an SDR canvas, which avoids the bridge's SDR conversion. */
 struct bridge_kind {
 	const char *name;
-	const char *label;
-	bool hdr;
+	const char *labels[2];
 };
 
-static const struct bridge_kind hdr_kind = {"OpenCapture HDR10", "OpenCapture OBS HDR", true};
-static const struct bridge_kind sdr_kind = {"OpenCapture SDR", "Elgato 4K X (Bridge)", false};
+static const struct bridge_kind hdr_kind = {"OpenCapture HDR10", {HDR_LABEL, NULL}};
+static const struct bridge_kind auto_kind = {"OpenCapture", {HDR_LABEL, SDR_LABEL}};
 
 struct bridge_format {
 	const char *fourcc;
@@ -44,6 +52,7 @@ struct bridge_source {
 	GCond wake;
 	bool visible;
 	bool closing;
+	uint64_t hdr_retry_at;
 };
 
 static char *read_attribute(const char *node, const char *attribute)
@@ -63,21 +72,22 @@ static char *active_mode(const char *node)
 	return read_attribute(node, "format");
 }
 
-static const struct bridge_format *bridge_format(const struct bridge_kind *kind, const char *mode)
+static const struct bridge_format *bridge_format(const char *label, const char *mode)
 {
 	if (!mode || strlen(mode) < 6 || mode[4] != ':')
 		return NULL;
+	const bool hdr = g_strcmp0(label, HDR_LABEL) == 0;
 	for (size_t i = 0; i < G_N_ELEMENTS(formats); i++) {
 		const struct bridge_format *format = &formats[i];
-		if (kind->hdr == (format->obs == VIDEO_FORMAT_P010) && strncmp(mode, format->fourcc, 4) == 0)
+		if (hdr == (format->obs == VIDEO_FORMAT_P010) && strncmp(mode, format->fourcc, 4) == 0)
 			return format;
 	}
 	return NULL;
 }
 
-static char *find_bridge(const struct bridge_kind *kind, char **mode)
+static char *find_labeled(const char *wanted, char **mode)
 {
-	/* Only virtual nodes with the packaged bridge's name are candidates. */
+	/* Only virtual nodes with the packaged bridge's names are candidates. */
 	g_autoptr(GDir) devices = g_dir_open(VIRTUAL_VIDEO, 0, NULL);
 	if (!devices)
 		return NULL;
@@ -88,12 +98,33 @@ static char *find_bridge(const struct bridge_kind *kind, char **mode)
 		    strspn(node + 5, "0123456789") != strlen(node + 5))
 			continue;
 		g_autofree char *label = read_attribute(node, "name");
-		if (g_strcmp0(label, kind->label) != 0)
+		if (g_strcmp0(label, wanted) != 0)
 			continue;
 		g_autofree char *current = active_mode(node);
-		if (bridge_format(kind, current)) {
+		if (bridge_format(wanted, current)) {
 			*mode = g_steal_pointer(&current);
 			return g_strdup(node);
+		}
+	}
+	return NULL;
+}
+
+static bool hdr_allowed(struct bridge_source *state)
+{
+	return os_gettime_ns() >= state->hdr_retry_at;
+}
+
+static char *find_bridge(struct bridge_source *state, const char **label, char **mode)
+{
+	for (size_t i = 0; i < G_N_ELEMENTS(state->kind->labels) && state->kind->labels[i]; i++) {
+		const char *candidate = state->kind->labels[i];
+		const bool fallback_exists = i + 1 < G_N_ELEMENTS(state->kind->labels) && state->kind->labels[i + 1];
+		if (g_strcmp0(candidate, HDR_LABEL) == 0 && fallback_exists && !hdr_allowed(state))
+			continue;
+		char *node = find_labeled(candidate, mode);
+		if (node) {
+			*label = candidate;
+			return node;
 		}
 	}
 	return NULL;
@@ -118,7 +149,10 @@ static GstCaps *mode_caps(const char *mode, const struct bridge_format *format)
 					   (int)values[0], "height", G_TYPE_INT, (int)values[1], "framerate",
 					   GST_TYPE_FRACTION, (int)values[2], (int)values[3], NULL);
 	if (!format->jpeg)
-		gst_caps_set_simple(caps, "format", G_TYPE_STRING, gst_video_format_to_string(format->raw), NULL);
+		gst_caps_set_simple(caps, "format", G_TYPE_STRING, gst_video_format_to_string(format->raw),
+				    "colorimetry", G_TYPE_STRING,
+				    format->obs == VIDEO_FORMAT_P010 ? "bt2100-pq" : "bt709", "pixel-aspect-ratio",
+				    GST_TYPE_FRACTION, 1, 1, NULL);
 	return caps;
 }
 
@@ -166,7 +200,7 @@ static bool output_frame(struct bridge_source *state, GstElement *pipeline, GstS
 	    (format->obs != VIDEO_FORMAT_YUY2 && GST_VIDEO_INFO_HEIGHT(&info) % 2))
 		return false;
 
-	const bool hdr = state->kind->hdr;
+	const bool hdr = format->obs == VIDEO_FORMAT_P010;
 	const enum video_colorspace sdr_color =
 		info.colorimetry.matrix == GST_VIDEO_COLOR_MATRIX_BT601 ? VIDEO_CS_601 : VIDEO_CS_709;
 	const enum video_colorspace color = hdr ? VIDEO_CS_2100_PQ : sdr_color;
@@ -215,18 +249,64 @@ static bool output_frame(struct bridge_source *state, GstElement *pipeline, GstS
 	return valid;
 }
 
-static void capture(struct bridge_source *state, const char *node, const char *mode)
+/* The bridge's loopback devices are read-only for users so that only the
+ * bridge output shows up in V4L2 device lists. v4l2src opens devices
+ * read-write, so frames are read with read() through fdsrc instead. */
+static int open_loopback(const char *device)
 {
-	const struct bridge_format *format = bridge_format(state->kind, mode);
+	int fd = open(device, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+	if (fd < 0)
+		return -1;
+	/* v4l2loopback reports frames to poll() only after a first read. */
+	char byte;
+	if (read(fd, &byte, 1) < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+		close(fd);
+		return -1;
+	}
+	const int flags = fcntl(fd, F_GETFL);
+	if (flags < 0 || fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) < 0) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+static gsize frame_size(GstCaps *caps, const struct bridge_format *format)
+{
+	const GstStructure *mode = gst_caps_get_structure(caps, 0);
+	int width = 0, height = 0;
+	if (!gst_structure_get_int(mode, "width", &width) || !gst_structure_get_int(mode, "height", &height))
+		return 0;
+	if (format->jpeg)
+		return (gsize)width * (gsize)height * 2;
+	GstVideoInfo info;
+	return gst_video_info_from_caps(&info, caps) ? GST_VIDEO_INFO_SIZE(&info) : 0;
+}
+
+static bool preferred_available(struct bridge_source *state, const char *label)
+{
+	if (g_strcmp0(label, state->kind->labels[0]) == 0 || !hdr_allowed(state))
+		return false;
+	g_autofree char *mode = NULL;
+	g_autofree char *node = find_labeled(state->kind->labels[0], &mode);
+	return node != NULL;
+}
+
+static void capture(struct bridge_source *state, const char *node, const char *label, const char *mode)
+{
+	const struct bridge_format *format = bridge_format(label, mode);
 	if (!format)
 		return;
 	g_autoptr(GstCaps) caps = mode_caps(mode, format);
 	if (!caps)
 		return;
+	const gsize size = frame_size(caps, format);
+	if (!size)
+		return;
 
 	g_autoptr(GError) error = NULL;
 	g_autofree char *description = g_strconcat(
-		"v4l2src name=input io-mode=mmap ! capsfilter name=mode",
+		"fdsrc name=input do-timestamp=true ! capsfilter name=mode",
 		format->jpeg ? " ! jpegdec ! videoconvert ! video/x-raw,format=I420" : "",
 		" ! appsink name=frames sync=false async=false max-buffers=1 drop=true enable-last-sample=false", NULL);
 	g_autoptr(GstElement) pipeline = gst_parse_launch(description, &error);
@@ -242,10 +322,16 @@ static void capture(struct bridge_source *state, const char *node, const char *m
 	g_autoptr(GstBus) bus = gst_element_get_bus(pipeline);
 	g_autoptr(GstClock) clock = gst_system_clock_obtain();
 	g_autofree char *device = g_build_filename("/dev", node, NULL);
-	g_object_set(input, "device", device, NULL);
+	const int fd = open_loopback(device);
+	if (fd < 0) {
+		blog(LOG_DEBUG, "[%s] Cannot open %s: %s", state->kind->name, device, g_strerror(errno));
+		return;
+	}
+	g_object_set(input, "fd", fd, "blocksize", (guint)size, NULL);
 	g_object_set(filter, "caps", caps, NULL);
 	gst_pipeline_use_clock(GST_PIPELINE(pipeline), clock);
 
+	bool stalled = false;
 	if (gst_element_set_state(pipeline, GST_STATE_PLAYING) != GST_STATE_CHANGE_FAILURE) {
 		uint64_t last_time = 0;
 		uint64_t last_frame = os_gettime_ns();
@@ -255,20 +341,27 @@ static void capture(struct bridge_source *state, const char *node, const char *m
 			const uint64_t now = os_gettime_ns();
 			if (now >= next_check) {
 				g_autofree char *current = active_mode(node);
-				if (g_strcmp0(current, mode) != 0)
+				if (g_strcmp0(current, mode) != 0 || preferred_available(state, label))
 					break;
 				next_check = now + 250 * GST_MSECOND;
 			}
 			g_autoptr(GstMessage) message = gst_bus_pop_filtered(bus, GST_MESSAGE_ERROR | GST_MESSAGE_EOS);
-			if (message || now - last_frame >= SIGNAL_TIMEOUT)
+			if (message || now - last_frame >= SIGNAL_TIMEOUT) {
+				stalled = !message;
 				break;
+			}
 			if (sample && output_frame(state, pipeline, sample, format, &last_time))
 				last_frame = now;
 		}
-		if (last_time)
+		if (last_time && !preferred_available(state, label))
 			obs_source_output_video2(state->source, NULL);
 	}
 	gst_element_set_state(pipeline, GST_STATE_NULL);
+	close(fd);
+	/* A stopped HDR feed can keep its last format for a while; use the SDR
+	 * bridge output in the meantime. */
+	if (stalled && g_strcmp0(label, HDR_LABEL) == 0)
+		state->hdr_retry_at = os_gettime_ns() + HDR_RETRY;
 }
 
 static gpointer worker(gpointer data)
@@ -276,9 +369,10 @@ static gpointer worker(gpointer data)
 	struct bridge_source *state = data;
 	while (wait_for_visibility(state)) {
 		g_autofree char *mode = NULL;
-		g_autofree char *node = find_bridge(state->kind, &mode);
+		const char *label = NULL;
+		g_autofree char *node = find_bridge(state, &label, &mode);
 		if (node && visible(state))
-			capture(state, node, mode);
+			capture(state, node, label, mode);
 
 		g_mutex_lock(&state->mutex);
 		if (state->visible && !state->closing)
@@ -294,10 +388,10 @@ static const char *hdr_name(void *unused)
 	return hdr_kind.name;
 }
 
-static const char *sdr_name(void *unused)
+static const char *auto_name(void *unused)
 {
 	UNUSED_PARAMETER(unused);
-	return sdr_kind.name;
+	return auto_kind.name;
 }
 
 static void *source_create(obs_source_t *source, const struct bridge_kind *kind)
@@ -318,10 +412,10 @@ static void *hdr_create(obs_data_t *settings, obs_source_t *source)
 	return source_create(source, &hdr_kind);
 }
 
-static void *sdr_create(obs_data_t *settings, obs_source_t *source)
+static void *auto_create(obs_data_t *settings, obs_source_t *source)
 {
 	UNUSED_PARAMETER(settings);
-	return source_create(source, &sdr_kind);
+	return source_create(source, &auto_kind);
 }
 
 static void source_destroy(void *data)
@@ -367,7 +461,9 @@ bool obs_module_load(void)
 	static struct obs_source_info hdr = {
 		.id = "opencapture_hdr10",
 		.type = OBS_SOURCE_TYPE_INPUT,
-		.output_flags = OBS_SOURCE_ASYNC_VIDEO | OBS_SOURCE_DO_NOT_DUPLICATE | OBS_SOURCE_CAP_DONT_SHOW_PROPERTIES,
+		/* Superseded by the automatic source; existing scenes keep working. */
+		.output_flags = OBS_SOURCE_ASYNC_VIDEO | OBS_SOURCE_DO_NOT_DUPLICATE | OBS_SOURCE_CAP_DONT_SHOW_PROPERTIES |
+				OBS_SOURCE_DEPRECATED,
 		.get_name = hdr_name,
 		.create = hdr_create,
 		.destroy = source_destroy,
@@ -378,8 +474,8 @@ bool obs_module_load(void)
 		.id = "opencapture_sdr",
 		.type = OBS_SOURCE_TYPE_INPUT,
 		.output_flags = OBS_SOURCE_ASYNC_VIDEO | OBS_SOURCE_DO_NOT_DUPLICATE | OBS_SOURCE_CAP_DONT_SHOW_PROPERTIES,
-		.get_name = sdr_name,
-		.create = sdr_create,
+		.get_name = auto_name,
+		.create = auto_create,
 		.destroy = source_destroy,
 		.show = source_show,
 		.hide = source_hide,
@@ -391,5 +487,5 @@ bool obs_module_load(void)
 
 const char *obs_module_description(void)
 {
-	return "SDR and native P010 HDR10 from the OpenCapture bridge";
+	return "Low-latency SDR and HDR10 video from the OpenCapture bridge";
 }

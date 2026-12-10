@@ -1,0 +1,11 @@
+# The bridge output is the only OpenCapture device that other apps should offer.
+SUBSYSTEM=="video4linux", ATTR{name}=="Elgato 4K X (Bridge)", TAG+="uaccess"
+
+# Internal loopback devices feed the OpenCapture app, the HDR conversion
+# service and the OpenCapture OBS source. OBS, browsers and other camera apps
+# open devices read-write, so read-only nodes without the desktop seat's ACL
+# keep them out of their device lists. OpenCapture reads them with read().
+# This rule runs after 70-uaccess.rules and before 73-seat-late.rules applies
+# seat ACLs.
+SUBSYSTEM=="video4linux", ATTR{name}=="OpenCapture Preview|OpenCapture HDR Conversion|OpenCapture SDR Preview|OpenCapture OBS HDR", \
+  TAG-="uaccess", OWNER="root", GROUP="root", MODE="0444", RUN+="/usr/bin/setfacl -b $devnode"

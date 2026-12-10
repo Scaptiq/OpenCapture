@@ -357,11 +357,20 @@ _finish_bridge_migration() (
     fi
 )
 
+_apply_device_rules() {
+    # Apply the device permissions to loopback nodes that already exist.
+    [[ -d /run/udev ]] || return 0
+    udevadm control --reload 2>/dev/null || return 0
+    udevadm trigger --action=change --subsystem-match=video4linux 2>/dev/null
+    udevadm settle --timeout=10 2>/dev/null || :
+}
+
 pre_install() {
     _prepare_bridge_migration install
 }
 
 post_install() {
+    _apply_device_rules
     _finish_bridge_migration
 }
 
@@ -370,6 +379,7 @@ pre_upgrade() {
 }
 
 post_upgrade() {
+    _apply_device_rules
     _finish_bridge_migration
 }
 

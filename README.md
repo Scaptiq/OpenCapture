@@ -153,29 +153,31 @@ before OBS can open it.
 
 ## Use with OBS
 
-Restart OBS after installing OpenCapture and add **OpenCapture SDR** under
-**Sources** in the Arch or CachyOS package of OBS Studio 33 or later. This
-source waits for the bridge to publish video and reconnects when the signal or
-capture mode changes. The bridge runs independently of the desktop app. Add the
-card's HDMI audio as a separate OBS audio input.
+Restart OBS after installing OpenCapture and add **OpenCapture** under
+**Sources** (Arch or CachyOS package of OBS Studio 33 or later). This is the
+lowest-latency way to use the card in OBS:
 
-The bridge is also available under **Video Capture Device (V4L2) → Elgato 4K X
-(Bridge)**. When switching to **OpenCapture SDR**, remove existing V4L2 sources
-that read that endpoint so the new source can claim it. In another scene, add
-the existing **OpenCapture SDR** source.
+- It reads the bridge directly and without OBS's frame buffering.
+- When the source sends HDR, it passes the HDR10 picture to OBS. On an SDR
+  canvas OBS tone maps it on the GPU, so the bridge's separate SDR conversion
+  (about two frames of delay) is skipped.
+- It waits for the bridge, follows signal and mode changes, and runs
+  independently of the desktop app.
 
-For native HDR10 video in the Arch or CachyOS package of OBS Studio 33 or later:
+Add the card's HDMI audio as a separate OBS audio input. To use the source in
+another scene, add the existing **OpenCapture** source.
 
-1. Select an HDR10 capture preset in OpenCapture. The bridge keeps using the
-   saved preset when you close the app.
-2. Restart OBS after installing OpenCapture and add **OpenCapture HDR10** in
-   **Sources**. This source uses the HDR10 resolution and frame rate from the
-   bridge. To use it in another scene, add the existing source.
-3. In **Settings → Advanced → Video**, select **P010**, **Rec. 2100 (PQ)** and
-   **Limited**. Set the intended output resolution and frame rate in
-   **Settings → Video**, and select a 10-bit HEVC or AV1 recording encoder.
-   **OpenCapture SDR** provides a tone-mapped SDR signal when an HDR10 preset
-   is active.
+The bridge also appears as **Video Capture Device (V4L2) → Elgato 4K X
+(Bridge)** for OBS and other apps. That device carries tone-mapped SDR while the
+source sends HDR, and OBS buffers V4L2 sources by default. If you use it, turn
+off **Use buffering** in its properties. OpenCapture's internal devices are
+read-only and do not show up in device lists.
+
+For HDR10 output in OBS, set **Settings → Advanced → Video** to **P010**,
+**Rec. 2100 (PQ)** and **Limited**, set the output resolution and frame rate in
+**Settings → Video**, and select a 10-bit HEVC or AV1 recording encoder. Scenes
+that still contain the earlier **OpenCapture HDR10** or **OpenCapture SDR**
+sources keep working.
 
 To change the shared preset, open **Device settings**, select **Capture preset**
 and a new value, then select **Apply setting**. End any recording before

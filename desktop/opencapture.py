@@ -18,10 +18,12 @@ import gi
 os.environ.setdefault("GSK_RENDERER", "gl")
 os.environ.setdefault("GSK_GPU_DISABLE", "mipmap")
 
+gi.require_version("Gdk", "4.0")
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gst", "1.0")
 gi.require_version("Gsk", "4.0")
-from gi.repository import Gdk, Gio, GLib, Gsk, Gst, Gtk, Pango
+gi.require_version("GstVideo", "1.0")
+from gi.repository import Gdk, Gio, GLib, Gsk, Gst, GstVideo, Gtk, Pango
 
 from capture_devices import (
     BRIDGE_INPUT, CaptureDevices, VideoMode, VideoModeProbeError, audio_inputs, automatic_video_caps,
@@ -263,6 +265,72 @@ def bridge_device():
     return loopback_device(BRIDGE_LABEL)
 
 
+# The internal loopback devices are read-only for users so that OBS, browsers
+# and other camera apps do not list them (they open devices read-write).
+# GStreamer's v4l2src also opens read-write, so OpenCapture reads them with
+# read() through fdsrc and takes the format from sysfs.
+LOOPBACK_MODE = re.compile(r"([A-Z0-9]{4}):([1-9][0-9]*)x([1-9][0-9]*)@([1-9][0-9]*)/([1-9][0-9]*)")
+LOOPBACK_CAPS = {
+    "P010": "video/x-raw,format=P010_10LE,colorimetry=bt2100-pq",
+    "YU12": "video/x-raw,format=I420,colorimetry=bt709",
+    "NV12": "video/x-raw,format=NV12,colorimetry=bt709",
+    "YUYV": "video/x-raw,format=YUY2,colorimetry=bt709",
+    "BGR3": "video/x-raw,format=BGR,colorimetry=sRGB",
+    "MJPG": "image/jpeg",
+}
+loopback_fds = {}
+
+
+def loopback_mode(device):
+    if not device:
+        return None
+    try:
+        return (Path("/sys/class/video4linux") / Path(device).name / "format").read_text().strip()
+    except OSError:
+        return None
+
+
+def loopback_caps(mode):
+    match = LOOPBACK_MODE.fullmatch(mode or "")
+    if not match or match[1] not in LOOPBACK_CAPS:
+        raise RuntimeError(f"Unsupported loopback format {mode or 'unknown'}.")
+    width, height, numerator, denominator = map(int, match.groups()[1:])
+    caps = Gst.Caps.from_string(
+        f"{LOOPBACK_CAPS[match[1]]},width={width},height={height},"
+        f"framerate={numerator}/{denominator},pixel-aspect-ratio=1/1"
+    )
+    if match[1] == "MJPG":
+        return caps, width * height * 2
+    info = GstVideo.VideoInfo.new_from_caps(caps)
+    if info is None:
+        raise RuntimeError(f"Unsupported loopback format {mode}.")
+    return caps, info.size
+
+
+def open_loopback(pipeline, device, mode):
+    """Attach a read-only descriptor for device to the pipeline's fdsrc "input"."""
+    caps, frame_size = loopback_caps(mode)
+    source = pipeline.get_by_name("input")
+    source.set_property("blocksize", frame_size)
+    pipeline.get_by_name("input_caps").set_property("caps", caps)
+    descriptor = os.open(device, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK)
+    try:
+        # v4l2loopback only reports readable frames to poll(), which fdsrc
+        # waits on, after the descriptor has read once.
+        os.read(descriptor, 1)
+    except BlockingIOError:
+        pass
+    except OSError:
+        os.close(descriptor)
+        raise
+    os.set_blocking(descriptor, True)
+    source.set_property("fd", descriptor)
+    loopback_fds[pipeline.get_name()] = descriptor
+
+
+LOOPBACK_SOURCE = "fdsrc name=input do-timestamp=true ! capsfilter name=input_caps"
+
+
 def preview_can_read(device):
     if not device:
         return False
@@ -480,6 +548,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.record_audio_device = None
         self.record_origin = 0
         self.device = self.audio = self.destination = None
+        self.preview_mode = None
         self.stop_pending = self.close_pending = False
         self.control_pending = False
         self.image_controls_window = self.image_controls_readback = None
@@ -1462,6 +1531,9 @@ class CaptureWindow(Gtk.ApplicationWindow):
     def dispose_pipeline(pipeline):
         pipeline.set_state(Gst.State.NULL)
         pipeline.get_bus().remove_signal_watch()
+        descriptor = loopback_fds.pop(pipeline.get_name(), None)
+        if descriptor is not None:
+            os.close(descriptor)
 
     def record_feed_overrun(self, _queue):
         if self.record_input is not None:
@@ -1516,7 +1588,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
 
     def start_preview(self, device):
         bridge = self.using_bridge()
-        source = VIDEO_SOURCE if bridge else VIDEO_SOURCE + " ! capsfilter name=capture_caps"
+        source = LOOPBACK_SOURCE if bridge else VIDEO_SOURCE + " ! capsfilter name=capture_caps"
         description = (
             source + " ! identity name=input_counter signal-handoffs=false"
             " ! queue ! decodebin ! video/x-raw"
@@ -1531,7 +1603,12 @@ class CaptureWindow(Gtk.ApplicationWindow):
             " ! appsink name=frames emit-signals=true sync=false async=false max-buffers=2 drop=true"
         )
         pipeline = Gst.parse_launch(description)
-        pipeline.get_by_name("input").set_property("device", device)
+        mode = None
+        if bridge:
+            mode = loopback_mode(device)
+            open_loopback(pipeline, device, mode)
+        else:
+            pipeline.get_by_name("input").set_property("device", device)
         if not bridge:
             requested = self.selected_capture_mode()
             caps = Gst.Caps.from_string(requested.caps) if requested else automatic_video_caps()
@@ -1545,6 +1622,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.preview = pipeline
         self.capture_rate_sample = (started, 0, 0)
         self.device = device
+        self.preview_mode = mode
         self.last_video = time.monotonic()
         self.audio_check_after = 0.0
 
@@ -1639,6 +1717,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
             self.dispose_pipeline(self.preview)
             self.preview = None
         self.device = None
+        self.preview_mode = None
         self.mode = ""
         self.capture_rate_sample = self.preview_rate_sample = None
         self.input_buffers_per_sec = self.preview_fps = None
@@ -1668,12 +1747,14 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.tonemapped_retry_after = now + 5
         try:
             pipeline = Gst.parse_launch(
-                "v4l2src name=input io-mode=mmap ! video/x-raw,format=I420"
-                + DISPLAY_CHAIN.format(rate=self.preview_rate, format="")
+                LOOPBACK_SOURCE + DISPLAY_CHAIN.format(rate=self.preview_rate, format="")
             )
-            pipeline.get_by_name("input").set_property("device", device)
+            mode = loopback_mode(device)
+            if not (mode or "").startswith("YU12:"):
+                raise RuntimeError("The tone-mapped preview is not ready.")
+            open_loopback(pipeline, device, mode)
             self.watch(pipeline)
-        except (GLib.Error, RuntimeError) as err:
+        except (GLib.Error, OSError, RuntimeError) as err:
             self.note.set_label(f"SDR preview unavailable. {err}")
             return
         self.tonemapped_preview = pipeline
@@ -1739,11 +1820,13 @@ class CaptureWindow(Gtk.ApplicationWindow):
         fps = self.sample_capture_rate(now)
         if fps > 0:
             self.last_video = now
-        if self.preview and (not readable or device != self.device or now - self.last_video > 5):
+        mode_changed = bool(self.preview and bridge and loopback_mode(device) != self.preview_mode)
+        if self.preview and (not readable or device != self.device or mode_changed
+                             or now - self.last_video > 5):
             if self.recording and not self.record_relay:
                 self.stop_recording()
             self.stop_preview()
-            self.retry_after = now + 2
+            self.retry_after = now + (0.5 if mode_changed else 2)
         if (not self.preview and readable and now >= self.retry_after and not self.stop_pending
                 and not self.waiting_for_capture_modes(now)):
             if not bridge:
@@ -1752,7 +1835,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
             try:
                 if device and not self.waiting_for_capture_modes(now):
                     self.start_preview(device)
-            except (GLib.Error, RuntimeError) as err:
+            except (GLib.Error, OSError, RuntimeError) as err:
                 self._preview_error = str(err)
                 self.retry_after = now + 5
         receiving = bool(self.preview and fps > 0)
