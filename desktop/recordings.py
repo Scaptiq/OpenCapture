@@ -21,7 +21,7 @@ from hdr import HDR_TO_SDR
 
 _CAPTURE_NAME = re.compile(
     r"(?P<kind>Capture|Snapshot)-(?P<timestamp>\d{8}-\d{6})-[0-9a-f]{8}"
-    r"(?P<recovered>-recovered)?(?P<sdr>-sdr)?\.(?P<extension>mkv|mp4|png)(?P<partial>\.partial)?"
+    r"(?P<recovered>-recovered)?(?P<sdr>-sdr)?\.(?P<extension>mkv|mp4|png|avif)(?P<partial>\.partial)?"
 )
 _RECENT_LIMIT = 40
 _EXPORT_LOCK = Lock()
@@ -52,13 +52,13 @@ def _recent_captures(folder, active=None):
                 if not match:
                     continue
                 extension = match["extension"]
-                if (match["kind"] == "Snapshot") != (extension == "png"):
+                if (match["kind"] == "Snapshot") != (extension in {"png", "avif"}):
                     continue
                 if match["sdr"] and (extension != "mp4" or match["partial"]):
                     continue
                 path = Path(entry.path)
                 if match["partial"]:
-                    if extension == "png" or match["recovered"] or path == active:
+                    if extension in {"png", "avif"} or match["recovered"] or path == active:
                         continue
                     if path.with_suffix("").exists() or _recovery_target(path).exists():
                         continue
@@ -296,7 +296,7 @@ class _CaptureLibrary(Gtk.Window):
         row.set_child(line)
 
         icon = Gtk.Image.new_from_icon_name(
-            "image-x-generic-symbolic" if path.suffix == ".png" else "video-x-generic-symbolic"
+            "image-x-generic-symbolic" if path.suffix in {".png", ".avif"} else "video-x-generic-symbolic"
         )
         line.append(icon)
         details = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True)

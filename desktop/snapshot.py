@@ -7,7 +7,7 @@ import gi
 gi.require_version("Gst", "1.0")
 from gi.repository import GLib, Gst
 
-from hdr import is_hdr10, tone_mapped_png
+from hdr import hdr_avif, is_hdr10, tone_mapped_png
 
 def _encoding_error(pipeline, fallback):
     message = pipeline.get_bus().pop_filtered(Gst.MessageType.ERROR)
@@ -52,9 +52,30 @@ def _encode_frame(sample):
         pipeline.set_state(Gst.State.NULL)
 
 
-def save_snapshot(sample, destination):
-    """Save a decoded Gst.Sample at native resolution. Call on a worker thread."""
-    data = tone_mapped_png(sample) if is_hdr10(sample.get_caps()) else _encode_frame(sample)
+def save_snapshot(sample, destination, hdr_copy=False):
+    """Save a decoded Gst.Sample at native resolution. Call on a worker thread.
+
+    HDR10 frames are tone mapped to an SDR PNG that displays correctly
+    everywhere. With hdr_copy, an untouched 10-bit PQ AVIF is written next to
+    it and its path is returned as the second value.
+    """
+    hdr = is_hdr10(sample.get_caps())
+    path = _write_png(sample, destination, hdr)
+    copy = None
+    if hdr and hdr_copy:
+        copy = path.with_suffix(".avif")
+        if copy.exists():
+            raise FileExistsError(f"{copy.name} already exists.")
+        try:
+            hdr_avif(sample, copy)
+        except Exception:
+            copy.unlink(missing_ok=True)
+            raise
+    return path, copy
+
+
+def _write_png(sample, destination, hdr):
+    data = tone_mapped_png(sample) if hdr else _encode_frame(sample)
     path = Path(destination)
     output = path.open("xb")
     try:

@@ -1,13 +1,13 @@
 # Build from a full OpenCapture checkout.
 pkgname=opencapture
 pkgver=0.1.0
-pkgrel=57
+pkgrel=58
 pkgdesc='Linux capture studio for V4L2 inputs with an independent Elgato 4K X OBS bridge'
 arch=('x86_64')
 url='https://github.com/Scaptiq/OpenCapture'
 license=('GPL-3.0-or-later' 'GPL-2.0-or-later')
 depends=('gtk4>=4.20' 'python' 'python-gobject' 'libusb' 'gst-plugin-gtk4' 'gst-plugins-base'
-         'gst-plugins-good' 'gst-plugins-bad' 'gst-plugins-ugly' 'gst-libav' 'gst-plugin-va' 'ffmpeg'
+         'gst-plugins-good' 'gst-plugins-bad' 'gst-plugins-ugly' 'gst-libav' 'gst-plugin-va' 'ffmpeg' 'libavif'
          'dkms' 'libgudev' 'libpulse' 'polkit')
 makedepends=('cargo' 'gst-plugins-base-libs' 'obs-studio>=33' 'simde')
 optdepends=('linux-cachyos-headers: DKMS headers for the standard CachyOS kernel'

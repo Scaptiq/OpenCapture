@@ -28,7 +28,7 @@ from capture_devices import (
     video_mode_from_caps, video_modes,
 )
 from hdr import (
-    configure_va_encoder, encoder_options, encoded_color_caps, hardware_video_format, has_hdr_metadata,
+    AVIF_ENCODER, configure_va_encoder, encoder_options, encoded_color_caps, hardware_video_format, has_hdr_metadata,
     hdr_colorimetry, is_hdr10, keep_main10_profile, recording_hardware_encoders,
 )
 from image_controls import ImageControlsWindow
@@ -523,6 +523,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.container, self.quality, self.listen_level = "mkv", "balanced", 70
         self.encoder = "auto"
         self.include_hdmi_audio = True
+        self.hdr_snapshots = True
         self.syncing_panel = False
         self.preview_rate = PREVIEW_RATES[0]
         self.capture_input_key = BRIDGE_INPUT
@@ -780,6 +781,9 @@ class CaptureWindow(Gtk.ApplicationWindow):
             audio = data.get("include_hdmi_audio")
             if isinstance(audio, bool):
                 self.include_hdmi_audio = audio
+            hdr_snapshots = data.get("hdr_snapshots")
+            if isinstance(hdr_snapshots, bool):
+                self.hdr_snapshots = hdr_snapshots
             volume = data.get("monitor_volume")
             if type(volume) is int and 0 <= volume <= 100:
                 self.listen_level = volume
@@ -815,6 +819,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
                 "folder": str(self.folder), "container": self.container, "quality": self.quality,
                 "encoder": self.encoder,
                 "include_hdmi_audio": self.include_hdmi_audio,
+                "hdr_snapshots": self.hdr_snapshots,
                 "monitor_volume": self.listen_level,
                 "preview_rate": self.preview_rate,
                 "capture_input": self.capture_input_key,
@@ -1156,17 +1161,24 @@ class CaptureWindow(Gtk.ApplicationWindow):
         return GLib.SOURCE_REMOVE
 
     def encode_snapshot(self, sample, target):
-        error = None
+        error = copy = None
         try:
-            save_snapshot(sample, target)
+            _path, copy = save_snapshot(sample, target, hdr_copy=self.hdr_snapshots and AVIF_ENCODER is not None)
         except (RuntimeError, ValueError, OSError) as err:
             error = str(err)
-        GLib.idle_add(self.snapshot_finished, target, error)
+            if target.exists():
+                error = f"Saved {target.name}, but the HDR copy failed. {error}"
+        GLib.idle_add(self.snapshot_finished, target, error, copy)
 
-    def snapshot_finished(self, target, error):
+    def snapshot_finished(self, target, error, copy=None):
         self.snapshot_busy = False
         if not self.closed:
-            self.note.set_label(f"Snapshot failed. {error}" if error else f"Snapshot saved: {target.name}")
+            if error:
+                self.note.set_label(error if target.exists() else f"Snapshot failed. {error}")
+            elif copy:
+                self.note.set_label(f"Snapshot saved: {target.name} and HDR copy {copy.name}")
+            else:
+                self.note.set_label(f"Snapshot saved: {target.name}")
         return GLib.SOURCE_REMOVE
 
     def toggle_monitor(self, toggle):

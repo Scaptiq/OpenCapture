@@ -2,6 +2,7 @@
 
 import functools
 import os
+import shutil
 import struct
 import subprocess
 
@@ -311,3 +312,36 @@ def tone_mapped_png(sample):
     if not result.stdout:
         raise RuntimeError("HDR10 snapshot encoder returned an empty image.")
     return result.stdout
+
+
+AVIF_ENCODER = shutil.which("avifenc")
+
+
+def hdr_avif(sample, destination):
+    """Write an HDR10 frame as a 10-bit BT.2020 PQ AVIF without tone mapping."""
+    if not AVIF_ENCODER:
+        raise RuntimeError("Install libavif (avifenc) to save HDR snapshots.")
+    info = GstVideo.VideoInfo.new_from_caps(sample.get_caps())
+    pixel_format = "p010le" if info.finfo.name == "P010_10LE" else "yuv420p10le"
+    color_range = "pc" if info.colorimetry.range == FULL_RANGE else "tv"
+    try:
+        y4m = subprocess.run(
+            ["/usr/bin/ffmpeg", "-v", "error", "-f", "rawvideo", "-pixel_format", pixel_format,
+             "-video_size", f"{info.width}x{info.height}", "-color_range", color_range,
+             "-i", "pipe:0", "-frames:v", "1", "-pix_fmt", "yuv420p10le", "-strict", "-1",
+             "-f", "yuv4mpegpipe", "pipe:1"],
+            input=_packed_hdr_frame(sample, info), capture_output=True, timeout=12, check=True,
+        ).stdout
+        command = [AVIF_ENCODER, "--stdin", "--cicp", "9/16/9", "--speed", "7", "--qcolor", "90",
+                   "--jobs", "all", "--ignore-exif", "--ignore-xmp"]
+        light = GstVideo.VideoContentLightLevel()
+        if light.from_caps(sample.get_caps()) and light.max_content_light_level:
+            command += ["--clli", f"{light.max_content_light_level},{light.max_frame_average_light_level}"]
+        subprocess.run(command + [str(destination)], input=y4m, capture_output=True,
+                       timeout=30, check=True)
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError("HDR snapshot encoding timed out.") from error
+    except subprocess.CalledProcessError as error:
+        detail = error.stderr.decode(errors="replace").strip().splitlines()
+        raise RuntimeError("HDR snapshot encoding failed." + (f" {detail[-1]}" if detail else "")) from error
+    return destination

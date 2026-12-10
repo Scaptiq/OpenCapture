@@ -2,6 +2,8 @@
 
 from gi.repository import GLib, GObject, Gtk, Pango
 
+from hdr import AVIF_ENCODER
+
 
 PREVIEW_RATES = (30, 60)
 
@@ -367,6 +369,22 @@ def build_controls(window):
     window.change_folder.connect("clicked", lambda _b: window.choose_folder(window, window.folder_name))
     folder_row.append(window.change_folder)
     recordings.append(folder_row)
+    window.hdr_snapshot_switch = Gtk.Switch(active=window.hdr_snapshots)
+
+    def hdr_snapshots_changed(switch, _property):
+        if switch.get_active() != window.hdr_snapshots:
+            window.hdr_snapshots = switch.get_active()
+            window.save_preferences()
+
+    window.hdr_snapshot_switch.connect("notify::active", hdr_snapshots_changed)
+    hdr_row = panel_row("Keep HDR in screenshots", window.hdr_snapshot_switch)
+    hdr_row.set_tooltip_text(
+        "Screenshots of an HDR source are saved as a PNG that looks right everywhere. "
+        "This adds an AVIF copy with the full HDR picture next to it.")
+    if not AVIF_ENCODER:
+        window.hdr_snapshot_switch.set_sensitive(False)
+        hdr_row.set_tooltip_text("Install libavif (avifenc) to keep HDR in screenshots.")
+    recordings.append(hdr_row)
     window.recording_lock = text("Locked while recording.", "muted")
     window.recording_lock.set_visible(False)
     recordings.append(window.recording_lock)
