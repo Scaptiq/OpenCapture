@@ -87,7 +87,7 @@ jobs:
           cargo build --release --locked
           # quick-sharun trims GStreamer plugins when CI is set. OpenCapture
           # needs x265enc for HDR10 recording without a GPU encoder.
-          env -u CI xvfb-run -a packaging/appimage/build.sh dist
+          env -u CI xvfb-run -a sh packaging/appimage/build.sh dist
 
       - name: Save the AppImage
         if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
