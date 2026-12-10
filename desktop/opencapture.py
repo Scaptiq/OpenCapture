@@ -28,7 +28,7 @@ from hdr import (
 from image_controls import ImageControlsWindow
 from recordings import show_recordings
 from snapshot import save_snapshot
-from workspace import CSS, PREVIEW_RATES, build_workspace
+from workspace import CSS, PREVIEW_RATES, build_workspace, show_chrome, sync_simple_panel, sync_source
 
 Gst.init(None)
 
@@ -508,6 +508,8 @@ class CaptureWindow(Gtk.ApplicationWindow):
             self.get_display(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
         )
         build_workspace(self)
+        # Hear the source by default. Recording volume is unaffected.
+        self.listen.set_active(True)
         self.capture_input_handler = self.capture_input.connect("notify::selected", self.change_capture_input)
         self.capture_mode_handler = self.capture_mode.connect("notify::selected", self.change_capture_mode)
         self.audio_input_handler = self.audio_input.connect("notify::selected", self.change_audio_input)
@@ -531,7 +533,9 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.tick_source = GLib.timeout_add_seconds(1, self.tick)
 
     def sync_panel(self, *_args):
-        self.controls_panel.set_reveal_child(self.panel_toggle.get_active() and not self.is_fullscreen())
+        fullscreen = self.is_fullscreen()
+        self.controls_panel.set_reveal_child(self.panel_toggle.get_active() and not fullscreen)
+        show_chrome(self, not fullscreen)
 
     def toggle_fullscreen(self, _button):
         self.unfullscreen() if self.is_fullscreen() else self.fullscreen()
@@ -805,6 +809,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
             f"{FORMATS[self.container]} · {audio_codec}\n{video_codec}\n{quality}"
         )
         self.destination_label.set_label(str(self.folder))
+        sync_simple_panel(self)
 
     def set_preview_rate(self, rate):
         self.preview_rate = rate
@@ -1163,9 +1168,9 @@ class CaptureWindow(Gtk.ApplicationWindow):
             self.monitor_pipeline = None
 
     def update_audio_meters(self, values=()):
-        for index, meter in enumerate(self.audio_meters):
-            db = values[index] if index < len(values) else -60
-            meter.set_value(max(0.0, min(1.0, (db + 60) / 60)))
+        # One overall level: the louder channel, so a single-sided source still shows activity.
+        db = max(values, default=-60)
+        self.audio_meter.set_value(max(0.0, min(1.0, (db + 60) / 60)))
 
     def refresh_bridge_state(self, now):
         if self.bridge_check_pending or now < self.bridge_check_after:
@@ -1752,6 +1757,8 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.snapshot.set_sensitive(receiving and not self.snapshot_busy and not self.control_pending)
         self.update_record_stats(now)
         self.recording_badge.set_visible(self.recording is not None)
+        self.update_storage()
+        sync_simple_panel(self)
         self.record.set_sensitive(
             not self.stop_pending and not self.control_pending and (receiving or self.recording is not None)
         )
@@ -2022,11 +2029,28 @@ class CaptureWindow(Gtk.ApplicationWindow):
             else:
                 self.record.remove_css_class(css_class)
 
+    def update_storage(self):
+        recording = self.recording is not None
+        if recording:
+            self.record_timer.add_css_class("running")
+        else:
+            self.record_timer.remove_css_class("running")
+            self.record_timer.set_label("00:00")
+            self.recording_size = None
+        try:
+            stats = os.statvfs(self.folder)
+            free = f"{GLib.format_size(stats.f_bavail * stats.f_frsize)} free"
+        except OSError:
+            free = ""
+        size = getattr(self, "recording_size", None)
+        self.storage_label.set_label(f"{size} · {free}" if size and free else free)
+
     def update_signal_badge(self, caps):
         if caps is None:
             self.signal_badge.set_label("No signal")
             self.signal_dot.remove_css_class("live")
             self.dynamic_range_badge.set_visible(False)
+            sync_source(self)
             return
         fields = caps.get_structure(0)
         height = fields.get_value("height")
@@ -2040,6 +2064,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
             self.dynamic_range_badge.add_css_class("hdr")
         else:
             self.dynamic_range_badge.remove_css_class("hdr")
+        sync_source(self, height, rate, self.hdr_input)
 
     def update_record_stats(self, now):
         if self.record_hardware and self.record_started is None:
@@ -2062,7 +2087,11 @@ class CaptureWindow(Gtk.ApplicationWindow):
             size = self.record_partial.stat().st_size
         except OSError:
             size = 0
-        label = f"{hours:02d}:{minutes:02d}:{seconds:02d}   {GLib.format_size(size)}"
+        elapsed_text = f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes:02d}:{seconds:02d}"
+        self.record_stats.set_label(elapsed_text)
+        self.record_timer.set_label(elapsed_text)
+        self.recording_size = GLib.format_size(size)
+        label = f"{elapsed_text}   {GLib.format_size(size)}"
         counts = self.recording_video_counts()
         if counts is not None:
             last_frames, sampled_at = self.recording_rate_sample
@@ -2081,7 +2110,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
             for count, description in adjustments:
                 if count:
                     label += f"   ·   {count} {description}"
-        self.record_stats.set_label(label)
+        self.recording_badge.set_tooltip_text(label)
 
     def stop_recording(self):
         if not self.stop_pending:
