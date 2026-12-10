@@ -56,3 +56,51 @@ jobs:
           files: packages/opencapture-[0-9]*-x86_64.pkg.tar.zst
           fail_on_unmatched_files: true
           generate_release_notes: false
+
+  appimage:
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/opencapture-v')
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    permissions:
+      contents: write
+    steps:
+      - name: Install build dependencies
+        run: |
+          pacman -Syu --noconfirm --needed base-devel git curl wget rust libusb \
+            python python-gobject python-cairo gtk4 libgudev libpulse \
+            gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugins-ugly \
+            gst-libav gst-plugin-gtk4 gst-plugin-va \
+            patchelf strace xorg-server-xvfb desktop-file-utils zsync
+          # Smaller builds of Mesa, GTK and ICU without the LLVM dependency.
+          curl -fsSL -o /tmp/get-debloated-pkgs.sh \
+            https://raw.githubusercontent.com/pkgforge-dev/Anylinux-AppImages/main/useful-tools/get-debloated-pkgs.sh
+          sh /tmp/get-debloated-pkgs.sh --add-common --prefer-nano
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build the AppImage
+        shell: bash
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          cargo build --release --locked
+          # quick-sharun trims GStreamer plugins when CI is set. OpenCapture
+          # needs x265enc for HDR10 recording without a GPU encoder.
+          env -u CI xvfb-run -a packaging/appimage/build.sh dist
+
+      - name: Save the AppImage
+        if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: opencapture-appimage
+          path: dist/*.AppImage
+          if-no-files-found: error
+
+      - name: Publish the AppImage
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/opencapture-v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.AppImage
+          fail_on_unmatched_files: true
+          generate_release_notes: false

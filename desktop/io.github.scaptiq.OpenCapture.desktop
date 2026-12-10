@@ -7,3 +7,4 @@ Icon=io.github.scaptiq.OpenCapture
 Terminal=false
 Categories=AudioVideo;Video;Recorder;
 StartupNotify=true
+StartupWMClass=io.github.scaptiq.OpenCapture
