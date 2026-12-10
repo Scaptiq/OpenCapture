@@ -12,6 +12,12 @@ import uuid
 
 import gi
 
+# GTK's Vulkan renderer and its mipmapped downscaling upload and filter each
+# 4K frame on the CPU with some drivers. The GL renderer without mipmaps keeps
+# the same HDR handling at a fraction of the main-thread time.
+os.environ.setdefault("GSK_RENDERER", "gl")
+os.environ.setdefault("GSK_GPU_DISABLE", "mipmap")
+
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gst", "1.0")
 gi.require_version("Gsk", "4.0")
@@ -1121,6 +1127,14 @@ class CaptureWindow(Gtk.ApplicationWindow):
         output = self.folder if folder is None else folder
         return output / f"{prefix}-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}.{extension}"
 
+    def update_record_gate(self):
+        gate = self.preview.get_by_name("record_gate") if self.preview else None
+        if gate:
+            with self.snapshot_lock:
+                wanted = self.record_input is not None or self.snapshot_target is not None
+            if gate.get_property("drop") == wanted:
+                gate.set_property("drop", not wanted)
+
     def take_snapshot(self, _button):
         if not self.preview or not self.snapshot.get_sensitive() or self.snapshot_busy:
             return
@@ -1128,6 +1142,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.snapshot_busy = True
         with self.snapshot_lock:
             self.snapshot_target = target
+        self.update_record_gate()
         self.snapshot.set_sensitive(False)
         self.note.set_label("Taking a snapshot…")
         GLib.timeout_add_seconds(4, self.snapshot_timeout, target)
@@ -1497,7 +1512,9 @@ class CaptureWindow(Gtk.ApplicationWindow):
             " video. ! valve name=raw_screen drop-mode=forward-sticky-events"
             # Keep the source color space and bit depth for GTK's display color management.
             + DISPLAY_CHAIN.format(rate=self.preview_rate, format="")
-            + " video. ! queue name=record_feed leaky=downstream"
+            # Frames reach Python only while a recording or snapshot needs them.
+            + " video. ! valve name=record_gate drop=true drop-mode=forward-sticky-events"
+            " ! queue name=record_feed leaky=downstream"
             " max-size-buffers=2 max-size-bytes=0 max-size-time=0"
             " ! appsink name=frames emit-signals=true sync=false async=false max-buffers=2 drop=true"
         )
@@ -1787,6 +1804,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.snapshot.set_sensitive(receiving and not self.snapshot_busy and not self.control_pending)
         self.update_record_stats(now)
         self.recording_badge.set_visible(self.recording is not None)
+        self.update_record_gate()
         self.apply_hdmi_signal(receiving)
         self.update_storage()
         sync_simple_panel(self)
@@ -1893,6 +1911,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.recording_rate_sample = (0, now)
         self.recording_fps = None
         self.record_input = source
+        self.update_record_gate()
         self.record_audio_device = None
         if audio:
             # Start the live mixer with one silent S16LE stereo sample at time zero.
