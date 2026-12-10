@@ -14,6 +14,7 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gst", "1.0")
+gi.require_version("Gsk", "4.0")
 from gi.repository import Gio, GLib, Gsk, Gst, Gtk, Pango
 
 from capture_devices import (
@@ -1693,6 +1694,8 @@ class CaptureWindow(Gtk.ApplicationWindow):
         receiving = bool(self.preview and fps > 0)
         self.received_fps = fps if receiving else 0.0
         self.empty_preview.set_visible(not receiving)
+        if not receiving:
+            self.update_signal_badge(None)
         if receiving:
             self._preview_error = None
             caps = self.preview.get_by_name("frames").get_static_pad("sink").get_current_caps()
@@ -1706,6 +1709,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
                     self.sync_preferences()
                 if self.record_input and not caps.is_equal(self.record_input.get_property("caps")):
                     self.stop_recording()
+                self.update_signal_badge(caps)
             negotiated = None
             if not bridge:
                 source_caps = self.preview.get_by_name("input").get_static_pad("src").get_current_caps()
@@ -1747,6 +1751,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.listen.set_sensitive(live_audio or monitoring)
         self.snapshot.set_sensitive(receiving and not self.snapshot_busy and not self.control_pending)
         self.update_record_stats(now)
+        self.recording_badge.set_visible(self.recording is not None)
         self.record.set_sensitive(
             not self.stop_pending and not self.control_pending and (receiving or self.recording is not None)
         )
@@ -1872,8 +1877,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         if backend:
             suffix += f" · {backend}"
         self.note.set_label(f"Recording {destination.name}{suffix}")
-        self.record.set_label("Stop recording")
-        self.record.add_css_class("active")
+        self.set_record_button("Stop recording", "active")
         self.sync_input_sensitivity()
         self.sync_preferences()
         self.update_record_stats(time.monotonic())
@@ -2009,6 +2013,34 @@ class CaptureWindow(Gtk.ApplicationWindow):
             rate.get_property("drop"), rate.get_property("duplicate"),
         )
 
+    def set_record_button(self, label, state=None):
+        self.record.update_property([Gtk.AccessibleProperty.LABEL], [label])
+        self.record.set_tooltip_text(f"{label} (Ctrl+Shift+R)")
+        for css_class in ("active", "saving"):
+            if css_class == state:
+                self.record.add_css_class(css_class)
+            else:
+                self.record.remove_css_class(css_class)
+
+    def update_signal_badge(self, caps):
+        if caps is None:
+            self.signal_badge.set_label("No signal")
+            self.signal_dot.remove_css_class("live")
+            self.dynamic_range_badge.set_visible(False)
+            return
+        fields = caps.get_structure(0)
+        height = fields.get_value("height")
+        has_rate, numerator, denominator = fields.get_fraction("framerate")
+        rate = f"{numerator / denominator:.2f}".rstrip("0").rstrip(".") if has_rate and denominator else ""
+        self.signal_badge.set_label(f"{height}p{rate}" if rate else f"{height}p")
+        self.signal_dot.add_css_class("live")
+        self.dynamic_range_badge.set_label("HDR10" if self.hdr_input else "SDR")
+        self.dynamic_range_badge.set_visible(True)
+        if self.hdr_input:
+            self.dynamic_range_badge.add_css_class("hdr")
+        else:
+            self.dynamic_range_badge.remove_css_class("hdr")
+
     def update_record_stats(self, now):
         if self.record_hardware and self.record_started is None:
             _, _, output_started = self.record_hardware
@@ -2054,7 +2086,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
     def stop_recording(self):
         if not self.stop_pending:
             self.stop_pending = True
-            self.record.set_label("Saving…")
+            self.set_record_button("Saving…", "saving")
             audio = self.record_audio
             self.record_input = self.record_audio = None
             if self.record_relay:
@@ -2089,8 +2121,7 @@ class CaptureWindow(Gtk.ApplicationWindow):
         self.recording_fps = None
         self.stop_pending = False
         self.record_started = None
-        self.record.set_label("Record")
-        self.record.remove_css_class("active")
+        self.set_record_button("Record")
         self.sync_input_sensitivity()
         self.sync_preferences()
         self.update_record_stats(time.monotonic())

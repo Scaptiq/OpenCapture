@@ -38,29 +38,39 @@ def inset(widget, margin):
     return widget
 
 
+def overlay_box(css_class, halign, valign, spacing=8):
+    box = Gtk.Box(spacing=spacing, halign=halign, valign=valign)
+    box.add_css_class(css_class)
+    return box
+
+
 def build_workspace(window):
     header = Gtk.HeaderBar()
     header.add_css_class("capture-header")
-    title = text("OpenCapture", "brand")
-    header.set_title_widget(title)
+    header.set_title_widget(text("OpenCapture", "brand"))
     header.pack_start(button("Library", "folder-videos-symbolic", window.show_library))
-    window.panel_toggle = button("Controls", "sidebar-show-symbolic", window.sync_panel, toggle=True)
+    window.panel_toggle = button("Settings", "emblem-system-symbolic", window.sync_panel, toggle=True)
     header.pack_end(window.panel_toggle)
     window.set_titlebar(header)
 
-    root = Gtk.Box(spacing=1)
+    root = Gtk.Box()
     root.add_css_class("workspace")
     window.set_child(root)
 
-    main = inset(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, hexpand=True), 16)
-    root.append(main)
+    stage = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True)
+    root.append(stage)
+
+    # The live picture fills the stage. Status and controls float above it.
     window.picture = Gtk.Picture(hexpand=True, vexpand=True, can_shrink=True)
     window.picture.set_content_fit(Gtk.ContentFit.CONTAIN)
+    preview = Gtk.Overlay(child=window.picture, vexpand=True)
+    preview.add_css_class("preview")
+
     empty = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10,
                     halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
     empty.add_css_class("monitor-empty")
     icon = Gtk.Image.new_from_icon_name("video-display-symbolic")
-    icon.set_pixel_size(32)
+    icon.set_pixel_size(48)
     empty.append(icon)
     window.empty_title = text("Checking the capture bridge…", "empty-title", wrap=True)
     window.hint = text("", "secondary", wrap=True)
@@ -69,34 +79,90 @@ def build_workspace(window):
         label.set_justify(Gtk.Justification.CENTER)
         empty.append(label)
     window.empty_preview = empty
-    preview = Gtk.Overlay(child=window.picture, vexpand=True)
-    preview.add_css_class("preview")
     preview.add_overlay(empty)
-    main.append(preview)
 
-    transport = Gtk.Box(spacing=8)
+    badge = inset(overlay_box("signal-badge", Gtk.Align.START, Gtk.Align.START), 14)
+    window.signal_dot = Gtk.Box(valign=Gtk.Align.CENTER)
+    window.signal_dot.add_css_class("signal-dot")
+    badge.append(window.signal_dot)
+    window.signal_badge = text("No signal", "signal-text")
+    badge.append(window.signal_badge)
+    window.dynamic_range_badge = text("", "range-chip")
+    window.dynamic_range_badge.set_visible(False)
+    badge.append(window.dynamic_range_badge)
+    preview.add_overlay(badge)
+
+    recording = inset(overlay_box("recording-badge", Gtk.Align.END, Gtk.Align.START), 14)
+    recording_dot = Gtk.Box(valign=Gtk.Align.CENTER)
+    recording_dot.add_css_class("recording-dot")
+    recording.append(recording_dot)
+    window.record_stats = text("", "record-stats")
+    recording.append(window.record_stats)
+    window.recording_badge = recording
+    recording.set_visible(False)
+    preview.add_overlay(recording)
+    stage.append(preview)
+
+    transport = Gtk.CenterBox()
     transport.add_css_class("transport")
-    window.record = Gtk.Button(label="Record", sensitive=False)
+    left = Gtk.Box(spacing=8, valign=Gtk.Align.CENTER)
+    window.listen = button("Monitor HDMI audio", "audio-volume-high-symbolic", window.toggle_monitor,
+                           toggle=True, icon_only=True)
+    window.listen.set_tooltip_text("Listen to HDMI audio without changing recorded volume")
+    window.listen.set_sensitive(False)
+    window.listen.set_valign(Gtk.Align.CENTER)
+    left.append(window.listen)
+    window.monitor_volume = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
+    window.monitor_volume.set_size_request(120, -1)
+    window.monitor_volume.set_draw_value(False)
+    window.monitor_volume.set_value(window.listen_level)
+    window.monitor_volume.update_property([Gtk.AccessibleProperty.LABEL], ["Monitoring volume"])
+    window.monitor_volume.set_tooltip_text("Adjust HDMI playback volume")
+    window.monitor_volume.connect("value-changed", window.adjust_monitor)
+    left.append(window.monitor_volume)
+    levels = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3, valign=Gtk.Align.CENTER)
+    meters = []
+    for description in ("Left HDMI audio level", "Right HDMI audio level"):
+        meter = Gtk.LevelBar(min_value=0, max_value=1, valign=Gtk.Align.CENTER)
+        meter.set_size_request(90, -1)
+        meter.update_property([Gtk.AccessibleProperty.LABEL], [description])
+        levels.append(meter)
+        meters.append(meter)
+    window.audio_meters = tuple(meters)
+    left.append(levels)
+    transport.set_start_widget(left)
+
+    center = Gtk.Box(spacing=14, valign=Gtk.Align.CENTER)
+
+    def round_shape(widget):
+        widget.set_halign(Gtk.Align.CENTER)
+        widget.set_valign(Gtk.Align.CENTER)
+        return widget
+
+    window.snapshot = button("Snapshot (Ctrl+Shift+S)", "camera-photo-symbolic", window.take_snapshot,
+                             icon_only=True)
+    window.snapshot.add_css_class("round")
+    window.snapshot.set_sensitive(False)
+    center.append(round_shape(window.snapshot))
+    window.record = Gtk.Button(sensitive=False)
     window.record.add_css_class("record")
+    window.record.set_child(Gtk.Box(halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER, css_classes=["record-core"]))
+    window.record.update_property([Gtk.AccessibleProperty.LABEL], ["Record"])
     window.record.set_tooltip_text("Start or stop recording (Ctrl+Shift+R)")
     window.record.connect("clicked", window.toggle_record)
-    transport.append(window.record)
-    window.snapshot = button("Snapshot", "camera-photo-symbolic", window.take_snapshot)
-    window.snapshot.set_tooltip_text("Save a PNG snapshot (Ctrl+Shift+S)")
-    window.snapshot.set_sensitive(False)
-    transport.append(window.snapshot)
-    window.record_stats = text("", "record-stats")
-    transport.append(window.record_stats)
-    transport.append(Gtk.Box(hexpand=True))
+    center.append(round_shape(window.record))
     window.fullscreen_button = button("Toggle fullscreen (F11)", "view-fullscreen-symbolic",
                                       window.toggle_fullscreen, icon_only=True)
-    transport.append(window.fullscreen_button)
-    main.append(transport)
+    window.fullscreen_button.add_css_class("round")
+    center.append(round_shape(window.fullscreen_button))
+    transport.set_center_widget(center)
 
-    window.note = text("", "secondary", wrap=True)
-    window.note.set_max_width_chars(65)
+    window.note = text("", "note", wrap=True)
+    window.note.set_max_width_chars(48)
     window.note.set_selectable(True)
-    main.append(window.note)
+    window.note.set_valign(Gtk.Align.CENTER)
+    transport.set_end_widget(window.note)
+    stage.append(transport)
 
     sidebar = build_controls(window)
     window.controls_panel = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.SLIDE_LEFT)
@@ -107,7 +173,7 @@ def build_workspace(window):
 
 def section(parent, title):
     block = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-    block.append(text(title, "section-title"))
+    block.append(text(title.upper(), "section-title"))
     parent.append(block)
     return block
 
@@ -153,7 +219,7 @@ def build_controls(window):
     scroll.add_css_class("controls-panel")
     scroll.set_child(panel)
 
-    signal = section(panel, "Signal")
+    signal = section(panel, "Input")
     selector, window.capture_input = input_selector("_Capture input")
     signal.append(selector)
     window.capture_mode_control, window.capture_mode = input_selector("Capture _mode", wrap=True)
@@ -193,33 +259,6 @@ def build_controls(window):
     audio.append(window.audio_input_control)
     window.audio_status = text("Waiting for audio", "secondary", wrap=True)
     audio.append(window.audio_status)
-    levels = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-    meters = []
-    for channel, description in (("L", "Left HDMI audio level"), ("R", "Right HDMI audio level")):
-        row = Gtk.Box(spacing=8)
-        row.append(Gtk.Label(label=channel, width_chars=2, xalign=0))
-        meter = Gtk.LevelBar(min_value=0, max_value=1, hexpand=True, valign=Gtk.Align.CENTER)
-        meter.update_property([Gtk.AccessibleProperty.LABEL], [description])
-        row.append(meter)
-        levels.append(row)
-        meters.append(meter)
-    window.audio_meters = tuple(meters)
-    audio.append(levels)
-    audio_row = Gtk.Box(spacing=8)
-    window.listen = button("Monitor", "audio-volume-high-symbolic", window.toggle_monitor, toggle=True)
-    window.listen.set_tooltip_text("Listen to HDMI audio without changing recorded volume")
-    window.listen.set_sensitive(False)
-    audio_row.append(window.listen)
-    window.monitor_volume = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
-    window.monitor_volume.set_hexpand(True)
-    window.monitor_volume.set_draw_value(False)
-    window.monitor_volume.set_value(window.listen_level)
-    window.monitor_volume.update_property([Gtk.AccessibleProperty.LABEL], ["Monitoring volume"])
-    window.monitor_volume.set_tooltip_text("Adjust HDMI playback volume")
-    window.monitor_volume.connect("value-changed", window.adjust_monitor)
-    audio_row.append(window.monitor_volume)
-    audio.append(audio_row)
-
     recording = section(panel, "Recording")
     window.record_profile = text("", "secondary", wrap=True)
     recording.append(window.record_profile)
@@ -230,23 +269,58 @@ def build_controls(window):
 
 
 CSS = """
-.workspace { background: #202630; color: #f4f0e8; }
-.capture-header { background: #252e3a; color: #f4f0e8; }
-.brand { font-weight: 750; letter-spacing: 0.02em; }
-.preview { background: #121720; border: 1px solid #49566a; border-radius: 6px; min-height: 180px; }
-.monitor-empty { color: #b7c9d5; padding: 18px; }
-.empty-title { color: #f4f0e8; font-size: 19px; font-weight: 700; }
-.controls-panel { background: #2a3442; color: #f4f0e8; border-left: 1px solid #49566a; }
-.section-title { font-weight: 750; font-size: 15px; }
-.secondary { color: #b7c9d5; }
-.transport { background: #2a3442; padding: 8px; border-radius: 6px; }
-.record { background: #fc8d6a; color: #221410; font-weight: 750; min-width: 90px; padding: 6px 12px; }
-.record:hover { background: #ffa78a; }
-.record.active { background: #f4d0bd; }
-.record:disabled { background: #465364; color: #e5e9ef; }
-.record-stats { color: #f4d0bd; font-variant-numeric: tabular-nums; }
-.controls-panel levelbar block.filled { background: #80dbc2; }
+.workspace, .capture-header { background: #0b0d10; color: #eef1f5; }
+.capture-header { border-bottom: 1px solid #1d2128; box-shadow: none; }
+.brand { font-weight: 750; letter-spacing: 0.04em; }
+.preview { background: #000000; min-height: 180px; }
+.monitor-empty { color: #9aa4b2; padding: 24px; }
+.empty-title { color: #eef1f5; font-size: 20px; font-weight: 700; }
+.secondary { color: #9aa4b2; }
+
+.signal-badge, .recording-badge {
+    background: alpha(#0b0d10, 0.72); border-radius: 8px; padding: 6px 12px;
+}
+.signal-text { font-weight: 700; font-variant-numeric: tabular-nums; }
+.signal-dot, .recording-dot { min-width: 9px; min-height: 9px; border-radius: 99px; }
+.signal-dot { background: #5b6472; }
+.signal-dot.live { background: #3ccf7a; }
+.range-chip {
+    font-size: 11px; font-weight: 800; letter-spacing: 0.06em; padding: 1px 7px;
+    border-radius: 4px; background: #262b33; color: #c9d1dc;
+}
+.range-chip.hdr { background: #f5c451; color: #1a1406; }
+.recording-dot { background: #e5484d; }
+.record-stats { color: #eef1f5; font-weight: 700; font-variant-numeric: tabular-nums; }
+
+.transport { background: #12151a; border-top: 1px solid #1d2128; padding: 10px 16px; }
+.transport button.round, .transport button.toggle {
+    border-radius: 99px; min-width: 40px; min-height: 40px; padding: 0;
+    background: #1d2128; color: #eef1f5;
+}
+.transport button.round:hover, .transport button.toggle:hover { background: #2a303a; }
+.transport button.toggle:checked { background: #3d8bfd; color: #ffffff; }
+.record {
+    border-radius: 99px; min-width: 58px; min-height: 58px; padding: 0;
+    background: #eef1f5; border: 3px solid #eef1f5;
+}
+.record:hover { background: #ffffff; }
+.record-core { min-width: 24px; min-height: 24px; border-radius: 99px; background: #e5484d; }
+.record.active .record-core { min-width: 20px; min-height: 20px; border-radius: 4px; }
+.record.saving .record-core { background: #9aa4b2; border-radius: 4px; }
+.record:disabled { background: #2a303a; border-color: #2a303a; }
+.record:disabled .record-core { background: #5b6472; }
+.note { color: #9aa4b2; font-size: 12px; }
+.transport levelbar block.filled { background: #3ccf7a; }
+.transport levelbar block.filled.full { background: #f5c451; }
+.transport scale highlight { background: #3d8bfd; }
+
+.controls-panel { background: #12151a; color: #eef1f5; border-left: 1px solid #1d2128; }
+.section-title {
+    font-size: 11px; font-weight: 800; letter-spacing: 0.08em; color: #9aa4b2;
+}
+.controls-panel button { background: #1d2128; color: #eef1f5; }
+.controls-panel button:hover { background: #2a303a; }
 .workspace button:focus-visible, .capture-header button:focus-visible {
-    outline: 2px solid #80dbc2; outline-offset: -2px;
+    outline: 2px solid #3d8bfd; outline-offset: -2px;
 }
 """
