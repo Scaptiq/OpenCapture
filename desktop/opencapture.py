@@ -21,7 +21,7 @@ os.environ.setdefault("GSK_GPU_DISABLE", "mipmap")
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gst", "1.0")
 gi.require_version("Gsk", "4.0")
-from gi.repository import Gio, GLib, Gsk, Gst, Gtk, Pango
+from gi.repository import Gdk, Gio, GLib, Gsk, Gst, Gtk, Pango
 
 from capture_devices import (
     BRIDGE_INPUT, CaptureDevices, VideoMode, VideoModeProbeError, audio_inputs, automatic_video_caps,
@@ -2330,8 +2330,27 @@ class CaptureWindow(Gtk.ApplicationWindow):
         return False
 
 
+APP_ID = "io.github.scaptiq.OpenCapture"
+
+
+def register_app_icon():
+    # A bundled copy (AppImage) sits next to the code; the distribution
+    # package installs the icon into the hicolor theme instead.
+    display = Gdk.Display.get_default()
+    if display is None:
+        return
+    theme = Gtk.IconTheme.get_for_display(display)
+    bundled = Path(__file__).resolve().parent / "icons"
+    if bundled.is_dir():
+        theme.add_search_path(str(bundled))
+    Gtk.Window.set_default_icon_name(APP_ID)
+
+
 def main():
-    app = Gtk.Application(application_id="io.github.scaptiq.OpenCapture")
+    GLib.set_prgname(APP_ID)
+    GLib.set_application_name("OpenCapture")
+    app = Gtk.Application(application_id=APP_ID)
+    app.connect("startup", lambda _app: register_app_icon())
     app.connect("activate", lambda instance: (instance.get_active_window() or CaptureWindow(instance)).present())
     return app.run()
 

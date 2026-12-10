@@ -32,6 +32,8 @@ fi
 # Application code. The system services (bridge, HDR conversion, loopback
 # driver) need root and stay in the distribution package.
 cp "$ROOT"/desktop/*.py "$APPDIR/share/opencapture/"
+mkdir -p "$APPDIR/share/opencapture/icons"
+cp "$ROOT/docs/assets/opencapture.svg" "$APPDIR/share/opencapture/icons/io.github.scaptiq.OpenCapture.svg"
 
 cat > "$APPDIR/AppRun.sh" <<'EOF'
 #!/bin/sh
