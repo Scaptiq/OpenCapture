@@ -21,8 +21,8 @@ from capture_devices import (
     video_mode_from_caps, video_modes,
 )
 from hdr import (
-    configure_va_encoder, encoder_options, hardware_video_format, has_hdr_metadata, hdr_colorimetry, is_hdr10,
-    recording_hardware_encoders,
+    configure_va_encoder, encoder_options, encoded_color_caps, hardware_video_format, has_hdr_metadata,
+    hdr_colorimetry, is_hdr10, keep_main10_profile, recording_hardware_encoders,
 )
 from image_controls import ImageControlsWindow
 from recordings import show_recordings
@@ -927,9 +927,23 @@ class CaptureWindow(Gtk.ApplicationWindow):
                 info.append(f"Image settings: {values or 'No adjustable controls reported'}")
         if self.record_backend:
             info.append(f"Recording encoder: {self.record_backend}")
+        if self.record_backend == "VA-API" and self.record_hardware and self.record_hardware[2].is_set():
+            encoder = self.recording.get_by_name("video_encoder")
+            if encoder is not None:
+                factory = encoder.get_factory()
+                if factory is not None:
+                    info.append(f"Active VA-API factory: {factory.get_name()}")
+                if encoder.find_property("rate-control"):
+                    rate_control = encoder.get_property("rate-control")
+                    info.append(f"Active VA-API rate control: {rate_control.value_nick}")
         if self.recording_fps is not None:
             info.append(f"Video sent to mux: {self.recording_fps:.1f} fps")
         if self.preview:
+            recording_caps = self.preview.get_by_name("frames").get_static_pad("sink").get_current_caps()
+            if recording_caps and recording_caps.is_fixed():
+                encoders = recording_hardware_encoders(recording_caps, self.container)
+                matches = ", ".join(encoders) if encoders else "None reported"
+                info.append(f"Hardware encoder matches for {FORMATS[self.container]}: {matches}")
             caps = self.preview.get_by_name("input").get_static_pad("src").get_current_caps()
             if caps and caps.is_fixed():
                 structure = caps.get_structure(0)
@@ -1752,14 +1766,14 @@ class CaptureWindow(Gtk.ApplicationWindow):
     def recording_encoders(self, caps):
         if self.encoder == "cpu":
             return (None,)
-        detected = recording_hardware_encoders(caps)
+        detected = recording_hardware_encoders(caps, self.container)
         if self.encoder == "auto":
             return (*detected, None)
         compatible = tuple(name for name in detected if name.startswith(self.encoder))
         if compatible:
             return compatible
-        if caps.is_fixed() and has_hdr_metadata(caps.get_structure(0)):
-            raise RuntimeError("Choose Automatic or CPU to preserve this signal's HDR metadata.")
+        if self.container == "mp4" and caps.is_fixed() and has_hdr_metadata(caps.get_structure(0)):
+            raise RuntimeError("Choose MKV for hardware encoding with this HDR metadata, or Automatic or CPU for MP4.")
         raise RuntimeError(f"{ENCODERS[self.encoder]} is unavailable for this source. Choose Automatic or CPU.")
 
     def start_raw_recording(self, caps, destination, quantizer, encoders):
@@ -1880,9 +1894,8 @@ class CaptureWindow(Gtk.ApplicationWindow):
                 f"{input_caps} ! {hardware} {options}"
                 f" ! video/x-{codec},profile=(string){profile},alignment=au ! {codec}parse"
             )
-            if hdr and not nvenc:
-                # VA-API may omit color description in the SPS. Write it into the file container.
-                video_encoder += f" ! capssetter caps=video/x-h265,colorimetry=(string){color}"
+            if hdr and (not nvenc or container == "mkv"):
+                video_encoder += " ! capssetter name=video_color"
         elif hdr:
             has_width, width = caps.get_structure(0).get_int("width")
             if has_width and width >= 3840:
@@ -1895,6 +1908,9 @@ class CaptureWindow(Gtk.ApplicationWindow):
                 "video/x-raw,format=I420_10LE ! x265enc name=video_encoder speed-preset=ultrafast"
                 " tune=zerolatency ! video/x-h265,profile=main-10 ! h265parse"
             )
+            if container == "mkv":
+                # x265 writes HDR10 SEI itself. Correct the Matroska copy of those values.
+                video_encoder += " ! capssetter name=video_color"
         else:
             video_encoder = (
                 "video/x-raw,format=I420 ! x264enc speed-preset=ultrafast tune=zerolatency"
@@ -1917,8 +1933,14 @@ class CaptureWindow(Gtk.ApplicationWindow):
         )
         source = pipeline.get_by_name("input")
         source.set_property("caps", caps)
+        color_filter = pipeline.get_by_name("video_color")
+        if color_filter is not None:
+            color_filter.set_property("caps", encoded_color_caps(caps, "h265", container))
         if hardware and not hardware.startswith("nv"):
-            configure_va_encoder(pipeline.get_by_name("video_encoder"), quantizer)
+            va_encoder = pipeline.get_by_name("video_encoder")
+            configure_va_encoder(va_encoder, quantizer)
+            if hdr:
+                keep_main10_profile(va_encoder.get_static_pad("src"))
         elif hdr and not hardware:
             pipeline.get_by_name("video_encoder").set_property("option-string", encoder_options(caps, quantizer))
         audio = pipeline.get_by_name("audio")

@@ -37,6 +37,12 @@ encoder requires support for the current capture mode. The recording panel shows
 the encoder in use during capture. If the CPU cannot keep up with 4K HDR10, the
 recording keeps the source timestamps and can have a variable frame rate.
 
+Choose **MKV** to use a matching hardware encoder with HDR10 mastering-display
+or content-light metadata. Matroska stores those values in the video track.
+Select **Automatic** or **CPU** to preserve that metadata in an MP4 recording.
+**Diagnostics → Capture** lists hardware encoder matches for the current signal
+and selected container.
+
 ## Install on Arch or CachyOS
 
 One OpenCapture package installs and updates the desktop app with its capture
