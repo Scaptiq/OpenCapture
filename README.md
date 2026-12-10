@@ -252,6 +252,20 @@ modes you tested. Reports from OBS or other Linux capture apps are welcome.
 - [Report a capture device](https://github.com/Scaptiq/OpenCapture/issues/new?template=capture-device.yml)
 - [Contribution guide](CONTRIBUTING.md)
 
+## About the 4K X protocol
+
+The 4K X has no public control documentation. OpenCapture talks to it through
+the card's USB control interface using command IDs and response layouts that
+were worked out for interoperability: from the earlier
+[elgato4k-linux](https://github.com/13bm/elgato4k-linux) project, from
+analysing how Elgato's Windows software talks to the card, and from checking
+every field against live responses. OpenCapture contains no Elgato code,
+firmware or other files, and only sends commands known to be safe. Signal
+detection uses read-only queries.
+
+OpenCapture is an independent project and is not affiliated with or endorsed
+by Elgato or Corsair. Elgato and 4K X are trademarks of Corsair Memory, Inc.
+
 ## Development
 
 - [Capture engine, formats, and troubleshooting](docs/CAPTURE.md)

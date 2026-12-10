@@ -10,13 +10,13 @@ permissions:
 jobs:
   linux:
     runs-on: ubuntu-latest
+    # Arch matches the packaged target and avoids depending on the runner
+    # image's apt mirrors, which have dropped packages between image updates.
+    container: archlinux:latest
     steps:
+      - name: Install build dependencies
+        run: pacman -Syu --noconfirm --needed base-devel git libusb rust
       - uses: actions/checkout@v4
-      - name: Install libusb
-        run: sudo apt-get update && sudo apt-get install -y libusb-1.0-0-dev
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
       - run: cargo test --locked
       - run: cargo test --locked --no-default-features
       - run: cargo clippy --locked --all-targets -- -D warnings
